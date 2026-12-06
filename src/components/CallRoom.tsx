@@ -19,6 +19,126 @@ interface CallRoomProps {
 
 type StreamSlotId = "screen" | "me" | "remote";
 type PipCorner = "br" | "bl" | "tl" | "tr";
+type ScreenQualityId = "720p24" | "720p30" | "1080p24" | "1080p30";
+
+interface ScreenQualityPreset {
+  id: ScreenQualityId;
+  label: string;
+  width: number;
+  height: number;
+  fps: number;
+  maxBitrate: number;
+}
+
+const SCREEN_QUALITY_PRESETS: ScreenQualityPreset[] = [
+  {
+    id: "720p24",
+    label: "720p 24 fps",
+    width: 1280,
+    height: 720,
+    fps: 24,
+    maxBitrate: 3_000_000,
+  },
+  {
+    id: "720p30",
+    label: "720p 30 fps",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    maxBitrate: 4_200_000,
+  },
+  {
+    id: "1080p24",
+    label: "1080p 24 fps",
+    width: 1920,
+    height: 1080,
+    fps: 24,
+    maxBitrate: 5_000_000,
+  },
+  {
+    id: "1080p30",
+    label: "1080p 30 fps",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    maxBitrate: 6_800_000,
+  },
+];
+
+const STORAGE_QUALITY_KEY = "peko_screen_quality_v1";
+
+function getQualityPreset(id: ScreenQualityId): ScreenQualityPreset {
+  return (
+    SCREEN_QUALITY_PRESETS.find((p) => p.id === id) || SCREEN_QUALITY_PRESETS[3]
+  );
+}
+
+async function applyTrackQualityConstraints(
+  videoTrack: MediaStreamTrack,
+  preset: ScreenQualityPreset
+) {
+  try {
+    // "motion" prevents Chromium's screenshare mode from throttling 1080p window capture down to ~23fps
+    if ("contentHint" in videoTrack) {
+      videoTrack.contentHint = "motion";
+    }
+    await videoTrack.applyConstraints({
+      width: { ideal: preset.width, max: preset.width },
+      height: { ideal: preset.height, max: preset.height },
+      frameRate: { ideal: preset.fps, max: preset.fps },
+    });
+  } catch {
+    // Fallback if OS/window source ignores strict max dimensions
+    try {
+      await videoTrack.applyConstraints({
+        frameRate: { ideal: preset.fps, max: preset.fps },
+      });
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+async function tuneScreenSenderParameters(
+  pc: RTCPeerConnection | undefined | null,
+  preset: ScreenQualityPreset
+) {
+  if (!pc) return;
+  const senders = pc.getSenders();
+  for (const sender of senders) {
+    if (sender.track?.kind === "video") {
+      try {
+        const params = sender.getParameters() as RTCRtpSendParameters & {
+          degradationPreference?:
+            | "maintain-framerate"
+            | "maintain-resolution"
+            | "balanced";
+        };
+        params.degradationPreference = "maintain-framerate";
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = preset.maxBitrate;
+        params.encodings[0].maxFramerate = preset.fps;
+        params.encodings[0].scaleResolutionDownBy = 1;
+        await sender.setParameters(params);
+      } catch {
+        // Ignore if browser restricts mid-state setParameters
+      }
+    } else if (sender.track?.kind === "audio") {
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = 160_000;
+        await sender.setParameters(params);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+}
 
 function createBlankVideoTrack(): MediaStreamTrack {
   const canvas = document.createElement("canvas");
@@ -66,6 +186,23 @@ function createSilentAudioTrack(): {
   };
 }
 
+function attachScreenQualityEnforcement(
+  pc: RTCPeerConnection | undefined | null,
+  getCurrentPreset: () => ScreenQualityPreset
+) {
+  if (!pc) return;
+  const enforce = () => {
+    void tuneScreenSenderParameters(pc, getCurrentPreset());
+  };
+  enforce();
+  pc.addEventListener("signalingstatechange", () => {
+    if (pc.signalingState === "stable") enforce();
+  });
+  pc.addEventListener("connectionstatechange", () => {
+    if (pc.connectionState === "connected") enforce();
+  });
+}
+
 function buildIceServers(): RTCIceServer[] {
   const servers: RTCIceServer[] = [
     { urls: "stun:stun.l.google.com:19302" },
@@ -111,6 +248,9 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
   const [camOn, setCamOn] = useState(false);
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [myScreenOn, setMyScreenOn] = useState(false);
+  const [screenQuality, setScreenQuality] =
+    useState<ScreenQualityId>("1080p30");
+  const screenQualityRef = useRef<ScreenQualityId>("1080p30");
   const [mySpeaking, setMySpeaking] = useState(false);
 
   // Streams
@@ -216,6 +356,17 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
     };
 
     updateEnv();
+    try {
+      const savedQ = localStorage.getItem(
+        STORAGE_QUALITY_KEY
+      ) as ScreenQualityId | null;
+      if (savedQ && SCREEN_QUALITY_PRESETS.some((p) => p.id === savedQ)) {
+        setScreenQuality(savedQ);
+        screenQualityRef.current = savedQ;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
     window.addEventListener("resize", updateEnv);
     document.addEventListener("fullscreenchange", onFsChange);
     return () => {
@@ -358,6 +509,9 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             { metadata: { kind: "screen" } }
           );
           screenCallRef.current = sc;
+          attachScreenQualityEnforcement(sc.peerConnection, () =>
+            getQualityPreset(screenQualityRef.current)
+          );
         }
       };
 
@@ -717,6 +871,32 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
     }
   };
 
+  // Change Screen Quality (works before sharing AND live mid-stream!)
+  const handleChangeScreenQuality = async (nextId: ScreenQualityId) => {
+    setScreenQuality(nextId);
+    screenQualityRef.current = nextId;
+    try {
+      localStorage.setItem(STORAGE_QUALITY_KEY, nextId);
+    } catch {
+      // Ignore
+    }
+
+    const preset = getQualityPreset(nextId);
+    const activeStream = localScreenStreamRef.current;
+    if (activeStream) {
+      const vTrack = activeStream.getVideoTracks()[0];
+      if (vTrack) {
+        await applyTrackQualityConstraints(vTrack, preset);
+      }
+    }
+    if (screenCallRef.current?.peerConnection) {
+      await tuneScreenSenderParameters(
+        screenCallRef.current.peerConnection,
+        preset
+      );
+    }
+  };
+
   // Toggle Screen Share (PC)
   const handleToggleScreenShare = async () => {
     if (myScreenOn) {
@@ -724,27 +904,34 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       return;
     }
 
+    const preset = getQualityPreset(screenQualityRef.current);
+
     try {
       const displayStream = await navigator.mediaDevices.getDisplayMedia({
         video: {
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-          frameRate: { ideal: 60 },
+          width: { ideal: preset.width, max: preset.width },
+          height: { ideal: preset.height, max: preset.height },
+          frameRate: { ideal: preset.fps, max: preset.fps },
         },
-        audio: true,
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
       });
+
+      const vTrack = displayStream.getVideoTracks()[0];
+      if (vTrack) {
+        await applyTrackQualityConstraints(vTrack, preset);
+        vTrack.onended = () => {
+          stopScreenShare();
+        };
+      }
 
       localScreenStreamRef.current = displayStream;
       setLocalScreenStream(displayStream);
       setMyScreenOn(true);
       syncMyProfile({ screenOn: true });
-
-      const vTrack = displayStream.getVideoTracks()[0];
-      if (vTrack) {
-        vTrack.onended = () => {
-          stopScreenShare();
-        };
-      }
 
       if (peerRef.current && remotePeerIdRef.current) {
         if (screenCallRef.current) {
@@ -758,6 +945,9 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           metadata: { kind: "screen" },
         });
         screenCallRef.current = sc;
+        attachScreenQualityEnforcement(sc.peerConnection, () =>
+          getQualityPreset(screenQualityRef.current)
+        );
       }
     } catch {
       // User cancelled screen picker
@@ -1005,7 +1195,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       >
         {/* Floating Mini-Modal */}
         <div
-          className={`transition-all duration-150 mr-1.5 p-3 rounded-2xl border-2 border-zinc-200 bg-[#12161e]/95 backdrop-blur-md shadow-2xl w-56 space-y-2 text-xs sm:text-sm ${
+          className={`transition-all duration-150 mr-1.5 p-3 rounded-2xl border-2 border-zinc-200 bg-[#12161e]/95 backdrop-blur-md shadow-2xl w-60 space-y-2 text-xs sm:text-sm ${
             menuOpen
               ? "opacity-100 translate-x-0 pointer-events-auto"
               : "opacity-0 translate-x-3 pointer-events-none"
@@ -1083,24 +1273,52 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             )}
           </div>
 
-          {/* Screen Share Toggle (Hidden on mobile browsers that block getDisplayMedia) */}
+          {/* Screen Share Toggle + Quality Presets (Hidden on mobile browsers that block getDisplayMedia) */}
           {canShareScreen && (
-            <button
-              type="button"
-              onClick={handleToggleScreenShare}
-              className={`w-full px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
-                myScreenOn
-                  ? "bg-emerald-400 text-zinc-950 font-semibold"
-                  : "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100"
-              }`}
-            >
-              <span className="flex items-center gap-2">
-                <i className="bi bi-display text-sm" />
-                <span>
-                  {myScreenOn ? "Dejar de compartir" : "Compartir pantalla"}
+            <>
+              <button
+                type="button"
+                onClick={handleToggleScreenShare}
+                className={`w-full px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
+                  myScreenOn
+                    ? "bg-emerald-400 text-zinc-950 font-semibold"
+                    : "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <i className="bi bi-display text-sm" />
+                  <span>
+                    {myScreenOn ? "Dejar de compartir" : "Compartir pantalla"}
+                  </span>
                 </span>
-              </span>
-            </button>
+              </button>
+
+              <div className="space-y-1.5 pt-1 border-t border-zinc-800/80">
+                <div className="flex items-center gap-1.5 text-xs text-zinc-400 px-0.5">
+                  <i className="bi bi-sliders text-xs" />
+                  <span>Calidad de transmisión</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {SCREEN_QUALITY_PRESETS.map((preset) => {
+                    const active = screenQuality === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => handleChangeScreenQuality(preset.id)}
+                        className={`px-2 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer border ${
+                          active
+                            ? "bg-sky-500 text-zinc-950 border-sky-400 font-semibold"
+                            : "bg-zinc-800/80 border-zinc-700/70 hover:bg-zinc-700 text-zinc-200"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
           )}
 
           {/* Fullscreen Toggle */}
