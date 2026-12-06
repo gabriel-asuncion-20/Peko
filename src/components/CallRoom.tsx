@@ -5,6 +5,10 @@ import type { DataConnection, MediaConnection, Peer } from "peerjs";
 import UserAvatar from "./UserAvatar";
 import { PinchZoomStage, StreamAudio, StreamVideo } from "./VideoStage";
 import {
+  createVoiceProcessor,
+  VoiceProcessorController,
+} from "@/utils/voiceProcessor";
+import {
   ActiveSession,
   DataPacket,
   generateMesaCode,
@@ -66,6 +70,7 @@ const SCREEN_QUALITY_PRESETS: ScreenQualityPreset[] = [
 ];
 
 const STORAGE_QUALITY_KEY = "peko_screen_quality_v1";
+const STORAGE_NOISE_GATE_KEY = "peko_noise_gate_v1";
 
 function getQualityPreset(id: ScreenQualityId): ScreenQualityPreset {
   return (
@@ -245,6 +250,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
   // Media permissions & local status
   const [requestingPerms, setRequestingPerms] = useState(true);
   const [micOn, setMicOn] = useState(false);
+  const [noiseGateOn, setNoiseGateOn] = useState(true);
+  const noiseGateRef = useRef<boolean>(true);
   const [camOn, setCamOn] = useState(false);
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [myScreenOn, setMyScreenOn] = useState(false);
@@ -295,12 +302,11 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
   const remotePeerIdRef = useRef<string | null>(null);
 
   const outboundStreamRef = useRef<MediaStream | null>(null);
-  const realAudioTrackRef = useRef<MediaStreamTrack | null>(null);
+  const voiceProcRef = useRef<VoiceProcessorController | null>(null);
   const realVideoTrackRef = useRef<MediaStreamTrack | null>(null);
   const blankVideoTrackRef = useRef<MediaStreamTrack | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
   const silentAudioCleanupRef = useRef<(() => void) | null>(null);
-  const vadCleanupRef = useRef<(() => void) | null>(null);
   const exitingRef = useRef(false);
 
   // Keep latest myProfile in ref for instant sync on newly opened connections
@@ -364,6 +370,12 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         setScreenQuality(savedQ);
         screenQualityRef.current = savedQ;
       }
+      const savedGate = localStorage.getItem(STORAGE_NOISE_GATE_KEY);
+      if (savedGate === "0" || savedGate === "1") {
+        const enabled = savedGate === "1";
+        setNoiseGateOn(enabled);
+        noiseGateRef.current = enabled;
+      }
     } catch {
       // Ignore storage access errors
     }
@@ -375,66 +387,13 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
     };
   }, []);
 
-  // Voice Activity Detection (green speaking ring)
-  const attachVoiceDetector = useCallback(
-    (audioTrack: MediaStreamTrack) => {
-      if (vadCleanupRef.current) {
-        vadCleanupRef.current();
-        vadCleanupRef.current = null;
-      }
-
-      try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext })
-            .webkitAudioContext;
-        const ctx = new AudioCtx();
-        const source = ctx.createMediaStreamSource(
-          new MediaStream([audioTrack])
-        );
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        source.connect(analyser);
-        const data = new Uint8Array(analyser.frequencyBinCount);
-
-        let lastState = false;
-        const interval = setInterval(() => {
-          if (!audioTrack.enabled || audioTrack.readyState !== "live") {
-            if (lastState) {
-              lastState = false;
-              setMySpeaking(false);
-              myProfileRef.current.speaking = false;
-              sendPacket({ type: "speaking", speaking: false });
-            }
-            return;
-          }
-          if (ctx.state === "suspended") {
-            ctx.resume().catch(() => {});
-          }
-          analyser.getByteFrequencyData(data);
-          let sum = 0;
-          for (let i = 0; i < data.length; i++) sum += data[i];
-          const avg = sum / data.length;
-          const nowSpeaking = avg > 14;
-          if (nowSpeaking !== lastState) {
-            lastState = nowSpeaking;
-            setMySpeaking(nowSpeaking);
-            myProfileRef.current.speaking = nowSpeaking;
-            sendPacket({ type: "speaking", speaking: nowSpeaking });
-          }
-        }, 130);
-
-        vadCleanupRef.current = () => {
-          clearInterval(interval);
-          try {
-            source.disconnect();
-            ctx.close();
-          } catch {
-            // Ignore
-          }
-        };
-      } catch {
-        // Ignore if AudioContext unavailable
+  // Sync speaking indicator driven directly by the Voice Gate processor
+  const handleSpeakingState = useCallback(
+    (speaking: boolean) => {
+      setMySpeaking(speaking);
+      if (myProfileRef.current.speaking !== speaking) {
+        myProfileRef.current.speaking = speaking;
+        sendPacket({ type: "speaking", speaking });
       }
     },
     [sendPacket]
@@ -638,12 +597,21 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
 
       let audioTrackForPeer: MediaStreamTrack;
       if (acquiredAudioTrack) {
-        realAudioTrackRef.current = acquiredAudioTrack;
         acquiredAudioTrack.enabled = true;
-        audioTrackForPeer = acquiredAudioTrack;
+        const processor = await createVoiceProcessor(
+          acquiredAudioTrack,
+          noiseGateRef.current,
+          handleSpeakingState
+        );
+        if (cancelled) {
+          processor.destroy();
+          blankVideo.stop();
+          return;
+        }
+        voiceProcRef.current = processor;
+        audioTrackForPeer = processor.outputTrack;
         setMicOn(true);
         myProfileRef.current.micOn = true;
-        attachVoiceDetector(acquiredAudioTrack);
       } else {
         const silent = createSilentAudioTrack();
         silentAudioCleanupRef.current = silent.cleanup;
@@ -765,9 +733,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
     return () => {
       cancelled = true;
       sendPacket({ type: "leave" });
-      vadCleanupRef.current?.();
+      voiceProcRef.current?.destroy();
       silentAudioCleanupRef.current?.();
-      realAudioTrackRef.current?.stop();
       realVideoTrackRef.current?.stop();
       blankVideoTrackRef.current?.stop();
       localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -782,9 +749,9 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
 
   // Toggle Microphone
   const handleToggleMic = async () => {
-    if (realAudioTrackRef.current) {
+    if (voiceProcRef.current) {
       const next = !micOn;
-      realAudioTrackRef.current.enabled = next;
+      voiceProcRef.current.setMicEnabled(next);
       setMicOn(next);
       if (!next) setMySpeaking(false);
       syncMyProfile({ micOn: next, ...(next ? {} : { speaking: false }) });
@@ -802,14 +769,31 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       });
       const track = s.getAudioTracks()[0];
       if (track) {
-        realAudioTrackRef.current = track;
-        await replaceOutgoingTrack("audio", track);
-        attachVoiceDetector(track);
+        const processor = await createVoiceProcessor(
+          track,
+          noiseGateRef.current,
+          handleSpeakingState
+        );
+        voiceProcRef.current = processor;
+        await replaceOutgoingTrack("audio", processor.outputTrack);
         setMicOn(true);
         syncMyProfile({ micOn: true });
       }
     } catch {
       // Permission denied by user in browser settings
+    }
+  };
+
+  // Toggle Discord-style Noise Suppression + Voice Activation Gate
+  const handleToggleNoiseGate = () => {
+    const next = !noiseGateOn;
+    setNoiseGateOn(next);
+    noiseGateRef.current = next;
+    voiceProcRef.current?.setNoiseGateEnabled(next);
+    try {
+      localStorage.setItem(STORAGE_NOISE_GATE_KEY, next ? "1" : "0");
+    } catch {
+      // Ignore
     }
   };
 
@@ -1260,6 +1244,26 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
               <span>Micrófono</span>
             </span>
             <span className="font-mono text-xs">{micOn ? "ON" : "OFF"}</span>
+          </button>
+
+          {/* Discord-style Noise Suppression & Voice Gate Toggle */}
+          <button
+            type="button"
+            onClick={handleToggleNoiseGate}
+            title="Solo activa el micrófono cuando detecta voz y filtra ruido de fondo"
+            className={`w-full px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
+              noiseGateOn
+                ? "bg-emerald-500/15 border border-emerald-400/50 text-emerald-300"
+                : "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300"
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <i className="bi bi-soundwave text-sm" />
+              <span>Supresión de ruido</span>
+            </span>
+            <span className="font-mono text-xs">
+              {noiseGateOn ? "ON" : "OFF"}
+            </span>
           </button>
 
           {/* Camera Toggle (+ Flip on Mobile) */}
