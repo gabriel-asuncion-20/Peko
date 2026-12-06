@@ -281,7 +281,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
     speaking: false,
   });
 
-  // Swap slots & Mobile Fullscreen PiP controls
+  // Swap slots, Expanded Regular Camera & Mobile Fullscreen PiP controls
+  const [expandedCam, setExpandedCam] = useState<"me" | "remote" | null>(null);
   const [mainSlot, setMainSlot] = useState<StreamSlotId>("screen");
   const [miniSlots, setMiniSlots] = useState<StreamSlotId[]>([]);
   const [pipCorner, setPipCorner] = useState<PipCorner>("br");
@@ -1171,6 +1172,35 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
   };
 
   const bothCamerasOffDuringScreen = anyScreenOn && miniSlots.length === 0;
+  const myHasCam = !!(camOn && localCamStream);
+  const remoteHasCam = !!(
+    remoteConnected &&
+    remoteProfile.camOn &&
+    remoteMediaStream
+  );
+  const activeRegularCamCount = (myHasCam ? 1 : 0) + (remoteHasCam ? 1 : 0);
+
+  // Auto-exit expanded camera view if that camera turns off or screen share starts
+  useEffect(() => {
+    if (anyScreenOn) {
+      if (expandedCam) setExpandedCam(null);
+      return;
+    }
+    if (expandedCam === "me" && !myHasCam) {
+      setExpandedCam(null);
+    } else if (expandedCam === "remote" && !remoteHasCam) {
+      setExpandedCam(null);
+    }
+  }, [anyScreenOn, expandedCam, myHasCam, remoteHasCam]);
+
+  // Adaptive camera box size for 2-person calls (scales down cleanly as more cameras turn on)
+  const regularCamSizeClass = isPortraitMobile
+    ? activeRegularCamCount === 1
+      ? "w-[90vw] max-w-lg aspect-video max-h-[48dvh]"
+      : "w-[90vw] max-w-lg aspect-video max-h-[38dvh]"
+    : activeRegularCamCount === 1
+    ? "w-[70vw] lg:w-[64vw] max-w-4xl aspect-video max-h-[74dvh]"
+    : "w-[44vw] max-w-3xl aspect-video max-h-[72dvh]";
 
   return (
     <div
@@ -1432,6 +1462,113 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             </p>
           </div>
         </div>
+      ) : !anyScreenOn && expandedCam ? (
+        /* ==================== MODE A-EXPANDED: FULLSCREEN SINGLE CAMERA ==================== */
+        <div
+          onClick={() => {
+            if (menuOpen) setMenuOpen(false);
+          }}
+          className="group/exp relative w-full h-full bg-[#07090c]"
+        >
+          <PinchZoomStage
+            enableZoom={isTouchDevice}
+            onTapStage={() => {
+              if (isTouchDevice) {
+                triggerTouchUsersReveal();
+              } else if (menuOpen) {
+                setMenuOpen(false);
+              }
+            }}
+          >
+            {renderSlotVisual(expandedCam, true)}
+          </PinchZoomStage>
+
+          {/* Reduce / Exit Expanded Camera Button */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpandedCam(null);
+            }}
+            title="Reducir cámara"
+            className={`fixed top-4 left-4 z-40 px-3 py-2 rounded-xl border border-zinc-700 bg-[#141820]/90 hover:bg-zinc-800 text-zinc-100 text-xs sm:text-sm font-medium shadow-xl flex items-center gap-2 cursor-pointer transition ${
+              isTouchDevice
+                ? "opacity-100"
+                : "opacity-0 group-hover/exp:opacity-100 focus:opacity-100"
+            }`}
+          >
+            <i className="bi bi-arrows-angle-contract text-xs" />
+            <span>Reducir</span>
+          </button>
+
+          {/* Other participant: mini camera (click to swap) if their cam is ON, else hover/tap avatars */}
+          {expandedCam === "me" && remoteHasCam ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setExpandedCam("remote");
+              }}
+              title="Ampliar esta cámara"
+              className={`fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-40 h-24 sm:w-48 sm:h-28 rounded-xl overflow-hidden bg-[#141820] shadow-2xl cursor-pointer transition transform hover:scale-105 ${
+                remoteProfile.speaking
+                  ? "border-2 border-emerald-400"
+                  : "border-2 border-zinc-200"
+              }`}
+            >
+              {renderSlotVisual("remote", false)}
+            </button>
+          ) : expandedCam === "remote" && myHasCam ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setExpandedCam("me");
+              }}
+              title="Ampliar tu cámara"
+              className={`fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-40 h-24 sm:w-48 sm:h-28 rounded-xl overflow-hidden bg-[#141820] shadow-2xl cursor-pointer transition transform hover:scale-105 ${
+                mySpeaking
+                  ? "border-2 border-emerald-400"
+                  : "border-2 border-zinc-200"
+              }`}
+            >
+              {renderSlotVisual("me", false)}
+            </button>
+          ) : (
+            <div
+              className={`group/bottom fixed bottom-0 inset-x-0 mx-auto w-72 h-20 z-30 flex items-end justify-center pb-4 ${
+                isTouchDevice && !touchUsersVisible ? "pointer-events-none" : ""
+              }`}
+            >
+              <div
+                className={`flex items-center gap-4 px-4 py-2 rounded-full border border-zinc-700/80 bg-[#12161e]/90 backdrop-blur-md shadow-2xl transition-opacity duration-200 ${
+                  isTouchDevice
+                    ? touchUsersVisible
+                      ? "opacity-100"
+                      : "opacity-0"
+                    : "opacity-0 group-hover/bottom:opacity-100"
+                }`}
+              >
+                <UserAvatar
+                  avatar={session.avatar}
+                  name={session.userName}
+                  speaking={mySpeaking}
+                  sizeClass="w-11 h-11"
+                  iconSizeClass="text-lg"
+                />
+                {remoteConnected && (
+                  <UserAvatar
+                    avatar={remoteProfile.avatar}
+                    name={remoteProfile.name}
+                    speaking={remoteProfile.speaking}
+                    sizeClass="w-11 h-11"
+                    iconSizeClass="text-lg"
+                  />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       ) : !anyScreenOn ? (
         /* ==================== MODE A: REGULAR CALL (NO SCREEN SHARE) ==================== */
         <div
@@ -1440,13 +1577,14 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           }}
           className={`w-full h-full flex ${
             isPortraitMobile ? "flex-col" : "flex-row"
-          } items-center justify-center gap-6 sm:gap-10 p-6`}
+          } items-center justify-center gap-5 sm:gap-8 p-4 sm:p-8`}
         >
           {/* Local Participant */}
-          <div className="flex flex-col items-center gap-2.5">
-            {camOn && localCamStream ? (
+          <div className="flex flex-col items-center gap-2.5 min-w-0">
+            {myHasCam ? (
               <div
-                className={`w-60 h-40 sm:w-80 sm:h-52 rounded-2xl overflow-hidden bg-[#141820] shadow-xl transition-all ${
+                onDoubleClick={() => setExpandedCam("me")}
+                className={`group/cam relative ${regularCamSizeClass} rounded-2xl overflow-hidden bg-[#141820] shadow-2xl transition-all ${
                   mySpeaking
                     ? "border-2 border-emerald-400 ring-4 ring-emerald-500/20"
                     : "border-2 border-zinc-300"
@@ -1457,6 +1595,22 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
                   fit="cover"
                   mirror={facingMode === "user"}
                 />
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExpandedCam("me");
+                  }}
+                  title="Hacer más grande la cámara"
+                  aria-label="Hacer más grande la cámara"
+                  className={`absolute top-3 right-3 z-20 w-9 h-9 rounded-xl border border-zinc-600/80 bg-black/65 hover:bg-black/85 text-zinc-100 flex items-center justify-center shadow-lg cursor-pointer transition ${
+                    isTouchDevice
+                      ? "opacity-100"
+                      : "opacity-0 group-hover/cam:opacity-100 focus:opacity-100"
+                  }`}
+                >
+                  <i className="bi bi-arrows-angle-expand text-sm" />
+                </button>
               </div>
             ) : (
               <UserAvatar
@@ -1477,10 +1631,11 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
 
           {/* Remote Participant (or Waiting Indicator) */}
           {remoteConnected ? (
-            <div className="flex flex-col items-center gap-2.5">
-              {remoteProfile.camOn && remoteMediaStream ? (
+            <div className="flex flex-col items-center gap-2.5 min-w-0">
+              {remoteHasCam ? (
                 <div
-                  className={`w-60 h-40 sm:w-80 sm:h-52 rounded-2xl overflow-hidden bg-[#141820] shadow-xl transition-all ${
+                  onDoubleClick={() => setExpandedCam("remote")}
+                  className={`group/cam relative ${regularCamSizeClass} rounded-2xl overflow-hidden bg-[#141820] shadow-2xl transition-all ${
                     remoteProfile.speaking
                       ? "border-2 border-emerald-400 ring-4 ring-emerald-500/20"
                       : "border-2 border-zinc-300"
@@ -1491,6 +1646,22 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
                     fit="cover"
                     mirror={false}
                   />
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setExpandedCam("remote");
+                    }}
+                    title="Hacer más grande la cámara"
+                    aria-label="Hacer más grande la cámara"
+                    className={`absolute top-3 right-3 z-20 w-9 h-9 rounded-xl border border-zinc-600/80 bg-black/65 hover:bg-black/85 text-zinc-100 flex items-center justify-center shadow-lg cursor-pointer transition ${
+                      isTouchDevice
+                        ? "opacity-100"
+                        : "opacity-0 group-hover/cam:opacity-100 focus:opacity-100"
+                    }`}
+                  >
+                    <i className="bi bi-arrows-angle-expand text-sm" />
+                  </button>
                 </div>
               ) : (
                 <UserAvatar
