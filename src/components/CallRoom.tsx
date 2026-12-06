@@ -967,11 +967,25 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
     }
   };
 
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const handleCopyMesa = async () => {
     try {
-      await navigator.clipboard.writeText(mesaCode);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(mesaCode);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = mesaCode;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
       setCopiedCode(true);
-      setTimeout(() => setCopiedCode(false), 1800);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedCode(false), 2200);
     } catch {
       // Ignore
     }
@@ -1182,6 +1196,17 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       {/* Persistent Audio Outputs so swapping views NEVER interrupts voice or shared PC audio */}
       <StreamAudio stream={remoteMediaStream} />
       <StreamAudio stream={remoteScreenStream} />
+
+      {/* Top Floating Toast when # Mesa is copied */}
+      {copiedCode && (
+        <div
+          role="status"
+          className="fixed top-5 inset-x-0 mx-auto w-fit z-50 px-4 py-2 rounded-full border border-emerald-400/80 bg-[#141820]/95 text-emerald-400 text-xs sm:text-sm font-semibold shadow-2xl flex items-center gap-2 pointer-events-none"
+        >
+          <i className="bi bi-check2-circle text-base" />
+          <span># de mesa copiada ({mesaCode})</span>
+        </div>
+      )}
 
       {/* Top-Right Docked Handle + Control Mini-Modal */}
       <div
@@ -1480,14 +1505,45 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
               </div>
             </div>
           ) : (
-            <div className="flex flex-col items-center gap-2.5">
-              <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full border-2 border-dashed border-zinc-700 bg-[#12161e] flex items-center justify-center text-zinc-500">
-                <i className="bi bi-person-plus text-3xl" />
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleCopyMesa();
+              }}
+              title="Haz clic para copiar el # de mesa"
+              className="group flex flex-col items-center gap-2.5 cursor-pointer focus:outline-none"
+            >
+              <div
+                className={`w-24 h-24 sm:w-28 sm:h-28 rounded-full border-2 border-dashed flex items-center justify-center transition-all duration-150 ${
+                  copiedCode
+                    ? "border-emerald-400 bg-emerald-500/10 text-emerald-400 scale-105"
+                    : "border-zinc-700 group-hover:border-zinc-400 bg-[#12161e] group-hover:bg-[#171c26] text-zinc-500 group-hover:text-zinc-200"
+                }`}
+              >
+                <i
+                  className={`bi ${
+                    copiedCode ? "bi-check2" : "bi-person-plus"
+                  } text-3xl`}
+                />
               </div>
-              <span className="text-xs sm:text-sm text-zinc-400">
-                Mesa #{mesaCode} · Esperando...
+              <span
+                className={`text-xs sm:text-sm transition-colors flex items-center gap-1.5 ${
+                  copiedCode
+                    ? "text-emerald-400 font-semibold"
+                    : "text-zinc-400 group-hover:text-zinc-200"
+                }`}
+              >
+                {copiedCode ? (
+                  <>
+                    <i className="bi bi-clipboard-check" />
+                    <span># de mesa copiada</span>
+                  </>
+                ) : (
+                  <span>Mesa #{mesaCode} · Esperando...</span>
+                )}
               </span>
-            </div>
+            </button>
           )}
         </div>
       ) : bothCamerasOffDuringScreen ? (
