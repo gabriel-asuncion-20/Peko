@@ -1,0 +1,1500 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { DataConnection, MediaConnection, Peer } from "peerjs";
+import UserAvatar from "./UserAvatar";
+import { PinchZoomStage, StreamAudio, StreamVideo } from "./VideoStage";
+import {
+  ActiveSession,
+  DataPacket,
+  generateMesaCode,
+  getHostPeerId,
+  PeerProfile,
+} from "@/types/peko";
+
+interface CallRoomProps {
+  session: ActiveSession;
+  onExit: (errorMessage?: string) => void;
+}
+
+type StreamSlotId = "screen" | "me" | "remote";
+type PipCorner = "br" | "bl" | "tl" | "tr";
+
+function createBlankVideoTrack(): MediaStreamTrack {
+  const canvas = document.createElement("canvas");
+  canvas.width = 4;
+  canvas.height = 4;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.fillStyle = "#0b0d11";
+    ctx.fillRect(0, 0, 4, 4);
+  }
+  const stream = canvas.captureStream(1);
+  const track = stream.getVideoTracks()[0];
+  track.enabled = false;
+  return track;
+}
+
+function createSilentAudioTrack(): {
+  track: MediaStreamTrack;
+  cleanup: () => void;
+} {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext })
+      .webkitAudioContext;
+  const ctx = new AudioCtx();
+  const oscillator = ctx.createOscillator();
+  const gain = ctx.createGain();
+  gain.gain.value = 0;
+  const dst = ctx.createMediaStreamDestination();
+  oscillator.connect(gain);
+  gain.connect(dst);
+  oscillator.start();
+  const track = dst.stream.getAudioTracks()[0];
+  track.enabled = false;
+  return {
+    track,
+    cleanup: () => {
+      try {
+        oscillator.stop();
+        ctx.close();
+      } catch {
+        // Ignore
+      }
+    },
+  };
+}
+
+function buildIceServers(): RTCIceServer[] {
+  const servers: RTCIceServer[] = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun.cloudflare.com:3478" },
+  ];
+
+  const turnUrl = process.env.NEXT_PUBLIC_TURN_URL;
+  const username = process.env.NEXT_PUBLIC_TURN_USERNAME;
+  const credential = process.env.NEXT_PUBLIC_TURN_CREDENTIAL;
+  if (turnUrl) {
+    servers.push({
+      urls: turnUrl.split(",").map((u) => u.trim()),
+      ...(username ? { username } : {}),
+      ...(credential ? { credential } : {}),
+    });
+  }
+  return servers;
+}
+
+export default function CallRoom({ session, onExit }: CallRoomProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  // Dynamic Mesa code (in case host retries on rare collision)
+  const [mesaCode, setMesaCode] = useState(session.mesaCode);
+
+  // Device & Responsive state
+  const [isTouchDevice, setIsTouchDevice] = useState(false);
+  const [isPortraitMobile, setIsPortraitMobile] = useState(false);
+  const [isLandscapeCompact, setIsLandscapeCompact] = useState(false);
+  const [canShareScreen, setCanShareScreen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  // Controls & Overlays state
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [touchUsersVisible, setTouchUsersVisible] = useState(false);
+  const touchUsersTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Media permissions & local status
+  const [requestingPerms, setRequestingPerms] = useState(true);
+  const [micOn, setMicOn] = useState(false);
+  const [camOn, setCamOn] = useState(false);
+  const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
+  const [myScreenOn, setMyScreenOn] = useState(false);
+  const [mySpeaking, setMySpeaking] = useState(false);
+
+  // Streams
+  const [localCamStream, setLocalCamStream] = useState<MediaStream | null>(null);
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(
+    null
+  );
+  const [remoteMediaStream, setRemoteMediaStream] =
+    useState<MediaStream | null>(null);
+  const [remoteScreenStream, setRemoteScreenStream] =
+    useState<MediaStream | null>(null);
+
+  // Remote peer profile
+  const [remoteConnected, setRemoteConnected] = useState(false);
+  const [remoteProfile, setRemoteProfile] = useState<PeerProfile>({
+    name: "Conectando...",
+    avatar: null,
+    micOn: false,
+    camOn: false,
+    screenOn: false,
+    speaking: false,
+  });
+
+  // Swap slots & Mobile Fullscreen PiP controls
+  const [mainSlot, setMainSlot] = useState<StreamSlotId>("screen");
+  const [miniSlots, setMiniSlots] = useState<StreamSlotId[]>([]);
+  const [pipCorner, setPipCorner] = useState<PipCorner>("br");
+  const [pipMinimized, setPipMinimized] = useState(false);
+  const pipDragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    moved: boolean;
+  }>({ active: false, startX: 0, startY: 0, moved: false });
+  const [pipDragDelta, setPipDragDelta] = useState({ x: 0, y: 0 });
+
+  // WebRTC / PeerJS refs
+  const peerRef = useRef<Peer | null>(null);
+  const dataConnRef = useRef<DataConnection | null>(null);
+  const mediaCallRef = useRef<MediaConnection | null>(null);
+  const screenCallRef = useRef<MediaConnection | null>(null);
+  const remotePeerIdRef = useRef<string | null>(null);
+
+  const outboundStreamRef = useRef<MediaStream | null>(null);
+  const realAudioTrackRef = useRef<MediaStreamTrack | null>(null);
+  const realVideoTrackRef = useRef<MediaStreamTrack | null>(null);
+  const blankVideoTrackRef = useRef<MediaStreamTrack | null>(null);
+  const localScreenStreamRef = useRef<MediaStream | null>(null);
+  const silentAudioCleanupRef = useRef<(() => void) | null>(null);
+  const vadCleanupRef = useRef<(() => void) | null>(null);
+  const exitingRef = useRef(false);
+
+  // Keep latest myProfile in ref for instant sync on newly opened connections
+  const myProfileRef = useRef<PeerProfile>({
+    name: session.userName,
+    avatar: session.avatar,
+    micOn: false,
+    camOn: false,
+    screenOn: false,
+    speaking: false,
+  });
+
+  const sendPacket = useCallback((packet: DataPacket) => {
+    const conn = dataConnRef.current;
+    if (conn && conn.open) {
+      try {
+        conn.send(packet);
+      } catch {
+        // Ignore transient send errors
+      }
+    }
+  }, []);
+
+  const syncMyProfile = useCallback(
+    (patch: Partial<PeerProfile>) => {
+      myProfileRef.current = { ...myProfileRef.current, ...patch };
+      sendPacket({ type: "profile", payload: myProfileRef.current });
+    },
+    [sendPacket]
+  );
+
+  // Detect screen size, orientation, touch capabilities, and screen share support
+  useEffect(() => {
+    const updateEnv = () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const touch =
+        window.matchMedia("(hover: none), (pointer: coarse)").matches ||
+        navigator.maxTouchPoints > 0;
+      setIsTouchDevice(touch);
+      setIsPortraitMobile(w < 768 && h > w);
+      setIsLandscapeCompact((touch || h < 540) && w >= h);
+
+      const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      const hasDisplayMedia =
+        typeof navigator.mediaDevices?.getDisplayMedia === "function" && !isIOS;
+      setCanShareScreen(hasDisplayMedia);
+    };
+
+    const onFsChange = () => {
+      setIsFullscreen(!!document.fullscreenElement);
+      updateEnv();
+    };
+
+    updateEnv();
+    window.addEventListener("resize", updateEnv);
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => {
+      window.removeEventListener("resize", updateEnv);
+      document.removeEventListener("fullscreenchange", onFsChange);
+    };
+  }, []);
+
+  // Voice Activity Detection (green speaking ring)
+  const attachVoiceDetector = useCallback(
+    (audioTrack: MediaStreamTrack) => {
+      if (vadCleanupRef.current) {
+        vadCleanupRef.current();
+        vadCleanupRef.current = null;
+      }
+
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext;
+        const ctx = new AudioCtx();
+        const source = ctx.createMediaStreamSource(
+          new MediaStream([audioTrack])
+        );
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        const data = new Uint8Array(analyser.frequencyBinCount);
+
+        let lastState = false;
+        const interval = setInterval(() => {
+          if (!audioTrack.enabled || audioTrack.readyState !== "live") {
+            if (lastState) {
+              lastState = false;
+              setMySpeaking(false);
+              myProfileRef.current.speaking = false;
+              sendPacket({ type: "speaking", speaking: false });
+            }
+            return;
+          }
+          if (ctx.state === "suspended") {
+            ctx.resume().catch(() => {});
+          }
+          analyser.getByteFrequencyData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i++) sum += data[i];
+          const avg = sum / data.length;
+          const nowSpeaking = avg > 14;
+          if (nowSpeaking !== lastState) {
+            lastState = nowSpeaking;
+            setMySpeaking(nowSpeaking);
+            myProfileRef.current.speaking = nowSpeaking;
+            sendPacket({ type: "speaking", speaking: nowSpeaking });
+          }
+        }, 130);
+
+        vadCleanupRef.current = () => {
+          clearInterval(interval);
+          try {
+            source.disconnect();
+            ctx.close();
+          } catch {
+            // Ignore
+          }
+        };
+      } catch {
+        // Ignore if AudioContext unavailable
+      }
+    },
+    [sendPacket]
+  );
+
+  // Replace video or audio track on active RTCPeerConnection
+  const replaceOutgoingTrack = useCallback(
+    async (kind: "audio" | "video", newTrack: MediaStreamTrack) => {
+      const outbound = outboundStreamRef.current;
+      if (outbound) {
+        const existing =
+          kind === "audio"
+            ? outbound.getAudioTracks()
+            : outbound.getVideoTracks();
+        existing.forEach((t) => outbound.removeTrack(t));
+        outbound.addTrack(newTrack);
+      }
+
+      const pc = mediaCallRef.current?.peerConnection;
+      if (pc) {
+        const sender = pc
+          .getSenders()
+          .find((s) => s.track && s.track.kind === kind);
+        if (sender) {
+          try {
+            await sender.replaceTrack(newTrack);
+          } catch {
+            // Ignore replace errors
+          }
+        }
+      }
+    },
+    []
+  );
+
+  // Stop local screen sharing cleanly
+  const stopScreenShare = useCallback(() => {
+    const stream = localScreenStreamRef.current;
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+      localScreenStreamRef.current = null;
+    }
+    if (screenCallRef.current) {
+      try {
+        screenCallRef.current.close();
+      } catch {
+        // Ignore
+      }
+      screenCallRef.current = null;
+    }
+    setLocalScreenStream(null);
+    setMyScreenOn(false);
+    syncMyProfile({ screenOn: false });
+    sendPacket({ type: "screen-stopped" });
+  }, [sendPacket, syncMyProfile]);
+
+  // Wire up an active DataConnection (host or guest)
+  const setupDataConnection = useCallback(
+    (conn: DataConnection) => {
+      dataConnRef.current = conn;
+      remotePeerIdRef.current = conn.peer;
+
+      const handleOpen = () => {
+        setRemoteConnected(true);
+        conn.send({ type: "profile", payload: myProfileRef.current });
+
+        // If we are already sharing our screen when the partner joins, push screen call immediately
+        if (localScreenStreamRef.current && peerRef.current) {
+          const sc = peerRef.current.call(
+            conn.peer,
+            localScreenStreamRef.current,
+            { metadata: { kind: "screen" } }
+          );
+          screenCallRef.current = sc;
+        }
+      };
+
+      if (conn.open) {
+        handleOpen();
+      } else {
+        conn.on("open", handleOpen);
+      }
+
+      conn.on("data", (raw) => {
+        const pkt = raw as DataPacket;
+        if (!pkt || typeof pkt !== "object") return;
+
+        if (pkt.type === "profile") {
+          setRemoteProfile(pkt.payload);
+          if (!pkt.payload.screenOn) {
+            setRemoteScreenStream(null);
+          }
+        } else if (pkt.type === "speaking") {
+          setRemoteProfile((prev) => ({ ...prev, speaking: pkt.speaking }));
+        } else if (pkt.type === "screen-stopped") {
+          setRemoteScreenStream(null);
+          setRemoteProfile((prev) => ({ ...prev, screenOn: false }));
+        } else if (pkt.type === "room-full") {
+          if (!exitingRef.current) {
+            exitingRef.current = true;
+            onExit("El número de mesa es inválido");
+          }
+        } else if (pkt.type === "leave") {
+          setRemoteConnected(false);
+          setRemoteMediaStream(null);
+          setRemoteScreenStream(null);
+          setRemoteProfile({
+            name: "Esperando...",
+            avatar: null,
+            micOn: false,
+            camOn: false,
+            screenOn: false,
+            speaking: false,
+          });
+        }
+      });
+
+      const handleDisconnect = () => {
+        if (dataConnRef.current === conn) {
+          dataConnRef.current = null;
+          remotePeerIdRef.current = null;
+          setRemoteConnected(false);
+          setRemoteMediaStream(null);
+          setRemoteScreenStream(null);
+        }
+      };
+
+      conn.on("close", handleDisconnect);
+      conn.on("error", handleDisconnect);
+    },
+    [onExit]
+  );
+
+  // Wire up an active MediaConnection for voice + camera
+  const setupMediaCall = useCallback((call: MediaConnection) => {
+    mediaCallRef.current = call;
+    call.on("stream", (stream) => {
+      setRemoteMediaStream(stream);
+    });
+    call.on("close", () => {
+      if (mediaCallRef.current === call) {
+        setRemoteMediaStream(null);
+      }
+    });
+  }, []);
+
+  // Main Initialization: Request Mic+Cam Permissions, then connect PeerJS
+  useEffect(() => {
+    let cancelled = false;
+
+    const init = async () => {
+      setRequestingPerms(true);
+
+      const blankVideo = createBlankVideoTrack();
+      blankVideoTrackRef.current = blankVideo;
+
+      let acquiredAudioTrack: MediaStreamTrack | null = null;
+
+      // 1) Request BOTH microphone and camera permissions as requested by user
+      try {
+        const bothStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            facingMode: "user",
+          },
+        });
+        acquiredAudioTrack = bothStream.getAudioTracks()[0] || null;
+        // Stop initial camera track right after permission check so webcam LED starts OFF until user turns Cam ON
+        bothStream.getVideoTracks().forEach((vt) => vt.stop());
+      } catch {
+        // Fallback: try audio-only (e.g., desktop PC with no webcam connected)
+        try {
+          const audioOnly = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+            video: false,
+          });
+          acquiredAudioTrack = audioOnly.getAudioTracks()[0] || null;
+        } catch {
+          acquiredAudioTrack = null;
+        }
+      }
+
+      if (cancelled) {
+        acquiredAudioTrack?.stop();
+        blankVideo.stop();
+        return;
+      }
+
+      let audioTrackForPeer: MediaStreamTrack;
+      if (acquiredAudioTrack) {
+        realAudioTrackRef.current = acquiredAudioTrack;
+        acquiredAudioTrack.enabled = true;
+        audioTrackForPeer = acquiredAudioTrack;
+        setMicOn(true);
+        myProfileRef.current.micOn = true;
+        attachVoiceDetector(acquiredAudioTrack);
+      } else {
+        const silent = createSilentAudioTrack();
+        silentAudioCleanupRef.current = silent.cleanup;
+        audioTrackForPeer = silent.track;
+        setMicOn(false);
+        myProfileRef.current.micOn = false;
+      }
+
+      const outbound = new MediaStream([audioTrackForPeer, blankVideo]);
+      outboundStreamRef.current = outbound;
+      setRequestingPerms(false);
+
+      // 2) Initialize PeerJS connection
+      const { Peer } = await import("peerjs");
+      if (cancelled) return;
+
+      const startPeer = (codeToUse: string) => {
+        const peerId =
+          session.role === "host" ? getHostPeerId(codeToUse) : undefined;
+        const peer = peerId
+          ? new Peer(peerId, {
+              debug: 0,
+              config: { iceServers: buildIceServers() },
+            })
+          : new Peer({
+              debug: 0,
+              config: { iceServers: buildIceServers() },
+            });
+
+        peerRef.current = peer;
+
+        peer.on("error", (err: { type?: string }) => {
+          if (cancelled || exitingRef.current) return;
+          if (session.role === "host" && err.type === "unavailable-id") {
+            // Ultra-rare 4-digit collision -> pick a fresh code seamlessly
+            try {
+              peer.destroy();
+            } catch {
+              // Ignore
+            }
+            const nextCode = generateMesaCode();
+            setMesaCode(nextCode);
+            startPeer(nextCode);
+            return;
+          }
+          if (session.role === "guest" && err.type === "peer-unavailable") {
+            exitingRef.current = true;
+            onExit("El número de mesa es inválido");
+          }
+        });
+
+        peer.on("connection", (incomingConn) => {
+          const meta = incomingConn.metadata as { probe?: boolean } | undefined;
+          if (meta?.probe) {
+            incomingConn.on("open", () => {
+              if (dataConnRef.current && dataConnRef.current.open) {
+                incomingConn.send({ type: "room-full" });
+              }
+            });
+            return;
+          }
+
+          // Reject 3rd participant cleanly since Peko is 1-on-1
+          if (dataConnRef.current && dataConnRef.current.open) {
+            incomingConn.on("open", () => {
+              incomingConn.send({ type: "room-full" });
+              setTimeout(() => incomingConn.close(), 250);
+            });
+            return;
+          }
+
+          setupDataConnection(incomingConn);
+        });
+
+        peer.on("call", (incomingCall) => {
+          const meta = incomingCall.metadata as { kind?: string } | undefined;
+          if (meta?.kind === "screen") {
+            incomingCall.on("stream", (sStream) => {
+              setRemoteScreenStream(sStream);
+              setRemoteProfile((prev) => ({ ...prev, screenOn: true }));
+            });
+            incomingCall.on("close", () => {
+              setRemoteScreenStream(null);
+            });
+            incomingCall.answer();
+            return;
+          }
+
+          setupMediaCall(incomingCall);
+          if (outboundStreamRef.current) {
+            incomingCall.answer(outboundStreamRef.current);
+          } else {
+            incomingCall.answer();
+          }
+        });
+
+        peer.on("open", () => {
+          if (cancelled) return;
+          if (session.role === "guest") {
+            const hostPeerId = getHostPeerId(codeToUse);
+            const dConn = peer.connect(hostPeerId, { reliable: true });
+            setupDataConnection(dConn);
+
+            if (outboundStreamRef.current) {
+              const mCall = peer.call(hostPeerId, outboundStreamRef.current, {
+                metadata: { kind: "media" },
+              });
+              setupMediaCall(mCall);
+            }
+          }
+        });
+      };
+
+      startPeer(session.mesaCode);
+    };
+
+    init();
+
+    return () => {
+      cancelled = true;
+      sendPacket({ type: "leave" });
+      vadCleanupRef.current?.();
+      silentAudioCleanupRef.current?.();
+      realAudioTrackRef.current?.stop();
+      realVideoTrackRef.current?.stop();
+      blankVideoTrackRef.current?.stop();
+      localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
+      try {
+        peerRef.current?.destroy();
+      } catch {
+        // Ignore
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Toggle Microphone
+  const handleToggleMic = async () => {
+    if (realAudioTrackRef.current) {
+      const next = !micOn;
+      realAudioTrackRef.current.enabled = next;
+      setMicOn(next);
+      if (!next) setMySpeaking(false);
+      syncMyProfile({ micOn: next, ...(next ? {} : { speaking: false }) });
+      return;
+    }
+
+    // Try acquiring mic if previously unavailable/blocked
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      const track = s.getAudioTracks()[0];
+      if (track) {
+        realAudioTrackRef.current = track;
+        await replaceOutgoingTrack("audio", track);
+        attachVoiceDetector(track);
+        setMicOn(true);
+        syncMyProfile({ micOn: true });
+      }
+    } catch {
+      // Permission denied by user in browser settings
+    }
+  };
+
+  // Toggle Camera
+  const handleToggleCam = async (overrideFacing?: "user" | "environment") => {
+    const targetFacing = overrideFacing || facingMode;
+    const turningOn = overrideFacing ? true : !camOn;
+
+    if (!turningOn) {
+      if (realVideoTrackRef.current) {
+        realVideoTrackRef.current.stop();
+        realVideoTrackRef.current = null;
+      }
+      setLocalCamStream(null);
+      if (blankVideoTrackRef.current) {
+        await replaceOutgoingTrack("video", blankVideoTrackRef.current);
+      }
+      setCamOn(false);
+      syncMyProfile({ camOn: false });
+      return;
+    }
+
+    try {
+      if (realVideoTrackRef.current) {
+        realVideoTrackRef.current.stop();
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          facingMode: targetFacing,
+        },
+        audio: false,
+      });
+      const vTrack = stream.getVideoTracks()[0];
+      if (vTrack) {
+        realVideoTrackRef.current = vTrack;
+        vTrack.onended = () => {
+          setLocalCamStream(null);
+          setCamOn(false);
+          syncMyProfile({ camOn: false });
+        };
+        setLocalCamStream(new MediaStream([vTrack]));
+        await replaceOutgoingTrack("video", vTrack);
+        setCamOn(true);
+        setPipMinimized(false);
+        syncMyProfile({ camOn: true });
+      }
+    } catch {
+      // No camera or permission denied
+    }
+  };
+
+  const handleFlipMobileCamera = async () => {
+    const nextFacing = facingMode === "user" ? "environment" : "user";
+    setFacingMode(nextFacing);
+    if (camOn) {
+      await handleToggleCam(nextFacing);
+    }
+  };
+
+  // Toggle Screen Share (PC)
+  const handleToggleScreenShare = async () => {
+    if (myScreenOn) {
+      stopScreenShare();
+      return;
+    }
+
+    try {
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 60 },
+        },
+        audio: true,
+      });
+
+      localScreenStreamRef.current = displayStream;
+      setLocalScreenStream(displayStream);
+      setMyScreenOn(true);
+      syncMyProfile({ screenOn: true });
+
+      const vTrack = displayStream.getVideoTracks()[0];
+      if (vTrack) {
+        vTrack.onended = () => {
+          stopScreenShare();
+        };
+      }
+
+      if (peerRef.current && remotePeerIdRef.current) {
+        if (screenCallRef.current) {
+          try {
+            screenCallRef.current.close();
+          } catch {
+            // Ignore
+          }
+        }
+        const sc = peerRef.current.call(remotePeerIdRef.current, displayStream, {
+          metadata: { kind: "screen" },
+        });
+        screenCallRef.current = sc;
+      }
+    } catch {
+      // User cancelled screen picker
+    }
+  };
+
+  // Toggle Browser Fullscreen
+  const handleToggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await rootRef.current?.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore on browsers where fullscreen API is restricted
+    }
+  };
+
+  const handleCopyMesa = async () => {
+    try {
+      await navigator.clipboard.writeText(mesaCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleLeave = () => {
+    exitingRef.current = true;
+    sendPacket({ type: "leave" });
+    onExit();
+  };
+
+  // Touch tap on screen reveals bottom user icons for 3s (YouTube style)
+  const triggerTouchUsersReveal = useCallback(() => {
+    if (menuOpen) {
+      setMenuOpen(false);
+      return;
+    }
+    if (touchUsersVisible) {
+      setTouchUsersVisible(false);
+      if (touchUsersTimerRef.current) clearTimeout(touchUsersTimerRef.current);
+      return;
+    }
+    setTouchUsersVisible(true);
+    if (touchUsersTimerRef.current) clearTimeout(touchUsersTimerRef.current);
+    touchUsersTimerRef.current = setTimeout(() => {
+      setTouchUsersVisible(false);
+    }, 3000);
+  }, [menuOpen, touchUsersVisible]);
+
+  // Determine active screen share stream (prefer remote screen if partner is sharing, else local screen)
+  const activeScreenStream = remoteScreenStream || localScreenStream;
+  const anyScreenOn = !!(
+    activeScreenStream &&
+    (myScreenOn || (remoteConnected && remoteProfile.screenOn))
+  );
+
+  // Determine available visual tiles when screen share is active
+  const availableScreenModeIds = useMemo<StreamSlotId[]>(() => {
+    if (!anyScreenOn) return [];
+    const list: StreamSlotId[] = ["screen"];
+    if (camOn && localCamStream) list.push("me");
+    if (remoteConnected && remoteProfile.camOn && remoteMediaStream) {
+      list.push("remote");
+    }
+    return list;
+  }, [
+    anyScreenOn,
+    camOn,
+    localCamStream,
+    remoteConnected,
+    remoteProfile.camOn,
+    remoteMediaStream,
+  ]);
+
+  // Reconcile mainSlot & miniSlots preserving exact slot positions
+  useEffect(() => {
+    if (!anyScreenOn) {
+      setMainSlot("screen");
+      setMiniSlots([]);
+      return;
+    }
+
+    setMainSlot((prevMain) => {
+      const nextMain = availableScreenModeIds.includes(prevMain)
+        ? prevMain
+        : "screen";
+      setMiniSlots((prevMinis) => {
+        const kept = prevMinis.filter(
+          (id) => id !== nextMain && availableScreenModeIds.includes(id)
+        );
+        const missing = availableScreenModeIds.filter(
+          (id) => id !== nextMain && !kept.includes(id)
+        );
+        return [...kept, ...missing];
+      });
+      return nextMain;
+    });
+  }, [anyScreenOn, availableScreenModeIds]);
+
+  const handleSwapSlot = (slotIndex: number) => {
+    const clickedId = miniSlots[slotIndex];
+    if (!clickedId) return;
+    const nextMinis = [...miniSlots];
+    nextMinis[slotIndex] = mainSlot;
+    setMainSlot(clickedId);
+    setMiniSlots(nextMinis);
+  };
+
+  // Drag-to-corner gesture for floating PiP in landscape/fullscreen
+  const handlePipPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    pipDragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+    };
+  };
+
+  const handlePipPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!pipDragRef.current.active) return;
+    const dx = e.clientX - pipDragRef.current.startX;
+    const dy = e.clientY - pipDragRef.current.startY;
+    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+      pipDragRef.current.moved = true;
+      setPipDragDelta({ x: dx, y: dy });
+    }
+  };
+
+  const handlePipPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!pipDragRef.current.active) return;
+    const wasMoved = pipDragRef.current.moved;
+    pipDragRef.current.active = false;
+    setPipDragDelta({ x: 0, y: 0 });
+
+    if (wasMoved) {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const isLeft = e.clientX < vw / 2;
+      const isTop = e.clientY < vh / 2;
+      const nextCorner: PipCorner = isTop
+        ? isLeft
+          ? "tl"
+          : "tr"
+        : isLeft
+        ? "bl"
+        : "br";
+      setPipCorner(nextCorner);
+    }
+  };
+
+  const cyclePipCorner = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const order: PipCorner[] = ["br", "bl", "tl", "tr"];
+    setPipCorner((prev) => order[(order.indexOf(prev) + 1) % order.length]);
+  };
+
+  const renderSlotVisual = (
+    slotId: StreamSlotId,
+    isMain: boolean
+  ): React.ReactNode => {
+    if (slotId === "screen") {
+      return (
+        <div className="relative w-full h-full flex items-center justify-center bg-[#07090c]">
+          <StreamVideo
+            stream={activeScreenStream}
+            fit="contain"
+            mirror={false}
+          />
+          {!isMain && (
+            <span className="absolute bottom-1.5 left-2 px-1.5 py-0.5 rounded bg-black/70 text-[11px] text-zinc-200 flex items-center gap-1">
+              <i className="bi bi-display" />
+              <span>Pantalla</span>
+            </span>
+          )}
+        </div>
+      );
+    }
+
+    if (slotId === "me") {
+      return (
+        <div className="relative w-full h-full flex items-center justify-center bg-[#10141c]">
+          <StreamVideo
+            stream={localCamStream}
+            fit={isMain ? "contain" : "cover"}
+            mirror={facingMode === "user"}
+          />
+          <span className="absolute bottom-1.5 left-2 px-2 py-0.5 rounded bg-black/65 text-[11px] text-zinc-100 truncate max-w-[85%]">
+            {session.userName}
+          </span>
+        </div>
+      );
+    }
+
+    return (
+      <div className="relative w-full h-full flex items-center justify-center bg-[#10141c]">
+        <StreamVideo
+          stream={remoteMediaStream}
+          fit={isMain ? "contain" : "cover"}
+          mirror={false}
+        />
+        <span className="absolute bottom-1.5 left-2 px-2 py-0.5 rounded bg-black/65 text-[11px] text-zinc-100 truncate max-w-[85%]">
+          {remoteProfile.name}
+        </span>
+      </div>
+    );
+  };
+
+  const isSlotSpeaking = (slotId: StreamSlotId) => {
+    if (slotId === "me") return mySpeaking;
+    if (slotId === "remote") return remoteProfile.speaking;
+    return false;
+  };
+
+  const pipCornerPosClass: Record<PipCorner, string> = {
+    tl: "top-3 left-3",
+    tr: "top-3 right-8",
+    bl: "bottom-3 left-3",
+    br: "bottom-3 right-8",
+  };
+
+  const bothCamerasOffDuringScreen = anyScreenOn && miniSlots.length === 0;
+
+  return (
+    <div
+      ref={rootRef}
+      className="relative w-full h-dvh bg-[#0b0d11] text-zinc-100 overflow-hidden select-none"
+    >
+      {/* Persistent Audio Outputs so swapping views NEVER interrupts voice or shared PC audio */}
+      <StreamAudio stream={remoteMediaStream} />
+      <StreamAudio stream={remoteScreenStream} />
+
+      {/* Top-Right Docked Handle + Control Mini-Modal */}
+      <div
+        onMouseEnter={() => {
+          if (!isTouchDevice) setMenuOpen(true);
+        }}
+        onMouseLeave={() => {
+          if (!isTouchDevice) setMenuOpen(false);
+        }}
+        className="fixed top-4 right-0 z-50 flex items-start"
+      >
+        {/* Floating Mini-Modal */}
+        <div
+          className={`transition-all duration-150 mr-1.5 p-3 rounded-2xl border-2 border-zinc-200 bg-[#12161e]/95 backdrop-blur-md shadow-2xl w-56 space-y-2 text-xs sm:text-sm ${
+            menuOpen
+              ? "opacity-100 translate-x-0 pointer-events-auto"
+              : "opacity-0 translate-x-3 pointer-events-none"
+          }`}
+        >
+          {/* Mesa Code Header */}
+          <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+            <span className="font-semibold text-zinc-100">
+              Mesa #{mesaCode}
+            </span>
+            <button
+              type="button"
+              onClick={handleCopyMesa}
+              className="px-2 py-0.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-sky-400 text-xs font-medium flex items-center gap-1 cursor-pointer transition"
+            >
+              <i className={`bi ${copiedCode ? "bi-check2" : "bi-clipboard"}`} />
+              <span>{copiedCode ? "Copiado" : "Copiar"}</span>
+            </button>
+          </div>
+
+          {/* Microphone Toggle */}
+          <button
+            type="button"
+            onClick={handleToggleMic}
+            className={`w-full px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
+              micOn
+                ? "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100"
+                : "bg-red-500/15 border border-red-500/40 text-red-300"
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <i
+                className={`bi ${
+                  micOn ? "bi-mic-fill" : "bi-mic-mute-fill"
+                } text-sm`}
+              />
+              <span>Micrófono</span>
+            </span>
+            <span className="font-mono text-xs">{micOn ? "ON" : "OFF"}</span>
+          </button>
+
+          {/* Camera Toggle (+ Flip on Mobile) */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => handleToggleCam()}
+              className={`flex-1 px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
+                camOn
+                  ? "bg-sky-500 text-zinc-950 font-semibold"
+                  : "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100"
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <i
+                  className={`bi ${
+                    camOn
+                      ? "bi-camera-video-fill"
+                      : "bi-camera-video-off-fill"
+                  } text-sm`}
+                />
+                <span>Cámara</span>
+              </span>
+              <span className="font-mono text-xs">{camOn ? "ON" : "OFF"}</span>
+            </button>
+
+            {isTouchDevice && camOn && (
+              <button
+                type="button"
+                onClick={handleFlipMobileCamera}
+                title="Cambiar cámara frontal/trasera"
+                className="px-2.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer transition"
+              >
+                <i className="bi bi-arrow-repeat text-sm" />
+              </button>
+            )}
+          </div>
+
+          {/* Screen Share Toggle (Hidden on mobile browsers that block getDisplayMedia) */}
+          {canShareScreen && (
+            <button
+              type="button"
+              onClick={handleToggleScreenShare}
+              className={`w-full px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
+                myScreenOn
+                  ? "bg-emerald-400 text-zinc-950 font-semibold"
+                  : "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100"
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <i className="bi bi-display text-sm" />
+                <span>
+                  {myScreenOn ? "Dejar de compartir" : "Compartir pantalla"}
+                </span>
+              </span>
+            </button>
+          )}
+
+          {/* Fullscreen Toggle */}
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            className="w-full px-3 py-2 rounded-xl bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100 flex items-center justify-between font-medium transition cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <i
+                className={`bi ${
+                  isFullscreen ? "bi-fullscreen-exit" : "bi-fullscreen"
+                } text-sm`}
+              />
+              <span>
+                {isFullscreen ? "Salir pantalla completa" : "Pantalla completa"}
+              </span>
+            </span>
+          </button>
+
+          {/* Leave Mesa */}
+          <button
+            type="button"
+            onClick={handleLeave}
+            className="w-full px-3 py-2 rounded-xl border border-red-500/80 text-red-400 hover:bg-red-500/15 flex items-center justify-center gap-2 font-semibold transition cursor-pointer mt-1"
+          >
+            <i className="bi bi-box-arrow-right text-sm" />
+            <span>Salir de mesa</span>
+          </button>
+        </div>
+
+        {/* Right-edge Docked Vertical Handle (matching user's sketch) */}
+        <button
+          type="button"
+          aria-label="Controles de llamada"
+          onClick={(e) => {
+            e.stopPropagation();
+            setMenuOpen((prev) => !prev);
+          }}
+          className={`w-6 py-3.5 rounded-l-lg border-2 border-r-0 border-zinc-200 ${
+            menuOpen ? "bg-zinc-100" : "bg-[#141820]"
+          } flex flex-col items-center justify-center gap-1.5 shadow-lg cursor-pointer transition`}
+        >
+          <span
+            className={`w-3 h-0.5 rounded-full ${
+              menuOpen ? "bg-zinc-950" : "bg-zinc-200"
+            }`}
+          />
+          <span
+            className={`w-3 h-0.5 rounded-full ${
+              menuOpen ? "bg-zinc-950" : "bg-zinc-200"
+            }`}
+          />
+          <span
+            className={`w-3 h-0.5 rounded-full ${
+              menuOpen ? "bg-zinc-950" : "bg-zinc-200"
+            }`}
+          />
+          <span
+            className={`w-3 h-0.5 rounded-full ${
+              menuOpen ? "bg-zinc-950" : "bg-zinc-200"
+            }`}
+          />
+        </button>
+      </div>
+
+      {/* Permission Requesting State */}
+      {requestingPerms ? (
+        <div className="w-full h-full flex flex-col items-center justify-center gap-4 p-6 text-center">
+          <UserAvatar
+            avatar={session.avatar}
+            name={session.userName}
+            sizeClass="w-24 h-24"
+            iconSizeClass="text-4xl"
+          />
+          <div className="space-y-1">
+            <p className="text-sm sm:text-base font-medium text-zinc-100">
+              Solicitando permisos de micrófono y cámara...
+            </p>
+            <p className="text-xs text-zinc-400">
+              Mesa #{mesaCode} · {session.userName}
+            </p>
+          </div>
+        </div>
+      ) : !anyScreenOn ? (
+        /* ==================== MODE A: REGULAR CALL (NO SCREEN SHARE) ==================== */
+        <div
+          onClick={() => {
+            if (menuOpen) setMenuOpen(false);
+          }}
+          className={`w-full h-full flex ${
+            isPortraitMobile ? "flex-col" : "flex-row"
+          } items-center justify-center gap-6 sm:gap-10 p-6`}
+        >
+          {/* Local Participant */}
+          <div className="flex flex-col items-center gap-2.5">
+            {camOn && localCamStream ? (
+              <div
+                className={`w-60 h-40 sm:w-80 sm:h-52 rounded-2xl overflow-hidden bg-[#141820] shadow-xl transition-all ${
+                  mySpeaking
+                    ? "border-2 border-emerald-400 ring-4 ring-emerald-500/20"
+                    : "border-2 border-zinc-300"
+                }`}
+              >
+                <StreamVideo
+                  stream={localCamStream}
+                  fit="cover"
+                  mirror={facingMode === "user"}
+                />
+              </div>
+            ) : (
+              <UserAvatar
+                avatar={session.avatar}
+                name={session.userName}
+                speaking={mySpeaking}
+                sizeClass="w-24 h-24 sm:w-28 sm:h-28"
+                iconSizeClass="text-4xl sm:text-5xl"
+              />
+            )}
+            <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-200">
+              <span>{session.userName}</span>
+              {!micOn && (
+                <i className="bi bi-mic-mute-fill text-red-400 text-xs" />
+              )}
+            </div>
+          </div>
+
+          {/* Remote Participant (or Waiting Indicator) */}
+          {remoteConnected ? (
+            <div className="flex flex-col items-center gap-2.5">
+              {remoteProfile.camOn && remoteMediaStream ? (
+                <div
+                  className={`w-60 h-40 sm:w-80 sm:h-52 rounded-2xl overflow-hidden bg-[#141820] shadow-xl transition-all ${
+                    remoteProfile.speaking
+                      ? "border-2 border-emerald-400 ring-4 ring-emerald-500/20"
+                      : "border-2 border-zinc-300"
+                  }`}
+                >
+                  <StreamVideo
+                    stream={remoteMediaStream}
+                    fit="cover"
+                    mirror={false}
+                  />
+                </div>
+              ) : (
+                <UserAvatar
+                  avatar={remoteProfile.avatar}
+                  name={remoteProfile.name}
+                  speaking={remoteProfile.speaking}
+                  sizeClass="w-24 h-24 sm:w-28 sm:h-28"
+                  iconSizeClass="text-4xl sm:text-5xl"
+                />
+              )}
+              <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-200">
+                <span>{remoteProfile.name}</span>
+                {!remoteProfile.micOn && (
+                  <i className="bi bi-mic-mute-fill text-red-400 text-xs" />
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center gap-2.5">
+              <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full border-2 border-dashed border-zinc-700 bg-[#12161e] flex items-center justify-center text-zinc-500">
+                <i className="bi bi-person-plus text-3xl" />
+              </div>
+              <span className="text-xs sm:text-sm text-zinc-400">
+                Mesa #{mesaCode} · Esperando...
+              </span>
+            </div>
+          )}
+        </div>
+      ) : bothCamerasOffDuringScreen ? (
+        /* ==================== MODE B: SCREEN SHARE + BOTH CAMERAS OFF ==================== */
+        <div className="relative w-full h-full bg-[#07090c]">
+          <PinchZoomStage
+            enableZoom={isTouchDevice}
+            onTapStage={() => {
+              if (isTouchDevice) {
+                triggerTouchUsersReveal();
+              } else if (menuOpen) {
+                setMenuOpen(false);
+              }
+            }}
+          >
+            {renderSlotVisual("screen", true)}
+          </PinchZoomStage>
+
+          {/* Bottom-center User Avatars:
+              - Desktop: invisible unless mouse hovers over bottom-center zone
+              - Mobile/Touch: appears for 3s when screen is tapped */}
+          <div
+            className={`group/bottom fixed bottom-0 inset-x-0 mx-auto w-72 h-20 z-30 flex items-end justify-center pb-4 ${
+              isTouchDevice && !touchUsersVisible ? "pointer-events-none" : ""
+            }`}
+          >
+            <div
+              className={`flex items-center gap-4 px-4 py-2 rounded-full border border-zinc-700/80 bg-[#12161e]/90 backdrop-blur-md shadow-2xl transition-opacity duration-200 ${
+                isTouchDevice
+                  ? touchUsersVisible
+                    ? "opacity-100"
+                    : "opacity-0"
+                  : "opacity-0 group-hover/bottom:opacity-100"
+              }`}
+            >
+              <UserAvatar
+                avatar={session.avatar}
+                name={session.userName}
+                speaking={mySpeaking}
+                sizeClass="w-11 h-11"
+                iconSizeClass="text-lg"
+              />
+              {remoteConnected && (
+                <UserAvatar
+                  avatar={remoteProfile.avatar}
+                  name={remoteProfile.name}
+                  speaking={remoteProfile.speaking}
+                  sizeClass="w-11 h-11"
+                  iconSizeClass="text-lg"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      ) : isPortraitMobile ? (
+        /* ==================== MODE C1: PORTRAIT MOBILE SCREEN SHARE + ACTIVE CAMERAS ==================== */
+        <div
+          onClick={() => {
+            if (menuOpen) setMenuOpen(false);
+          }}
+          className="w-full h-full flex flex-col justify-between bg-[#07090c] p-2.5 gap-2.5"
+        >
+          {/* Unobstructed Main Stage above */}
+          <div
+            className={`relative flex-1 min-h-0 w-full rounded-xl overflow-hidden bg-[#0b0d11] ${
+              isSlotSpeaking(mainSlot)
+                ? "border-2 border-emerald-400"
+                : "border border-zinc-800"
+            }`}
+          >
+            <PinchZoomStage enableZoom={mainSlot === "screen"}>
+              {renderSlotVisual(mainSlot, true)}
+            </PinchZoomStage>
+          </div>
+
+          {/* Bottom Free Space holds Mini Slots cleanly without covering shared PC screen */}
+          <div className="w-full h-28 shrink-0 flex items-center justify-center gap-2.5">
+            {miniSlots.map((slotId, idx) => (
+              <button
+                key={slotId}
+                type="button"
+                onClick={() => handleSwapSlot(idx)}
+                className={`relative flex-1 max-w-[180px] h-full rounded-xl overflow-hidden bg-[#141820] shadow-lg cursor-pointer transition active:scale-95 ${
+                  isSlotSpeaking(slotId)
+                    ? "border-2 border-emerald-400"
+                    : "border-2 border-zinc-300"
+                }`}
+              >
+                {renderSlotVisual(slotId, false)}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : isLandscapeCompact ? (
+        /* ==================== MODE C2: MOBILE LANDSCAPE / FULLSCREEN + FLOATING PIP CAMERAS ==================== */
+        <div
+          onClick={() => {
+            if (menuOpen) setMenuOpen(false);
+          }}
+          className="relative w-full h-full bg-[#07090c]"
+        >
+          <PinchZoomStage enableZoom={mainSlot === "screen"}>
+            {renderSlotVisual(mainSlot, true)}
+          </PinchZoomStage>
+
+          {pipMinimized ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPipMinimized(false);
+              }}
+              className={`fixed ${pipCornerPosClass[pipCorner]} z-30 px-3 py-1.5 rounded-full border-2 border-zinc-200 bg-[#141820]/95 text-xs font-semibold text-zinc-100 shadow-xl flex items-center gap-1.5 cursor-pointer`}
+            >
+              <i className="bi bi-eye" />
+              <span>Cámaras</span>
+            </button>
+          ) : (
+            <div
+              onPointerDown={handlePipPointerDown}
+              onPointerMove={handlePipPointerMove}
+              onPointerUp={handlePipPointerUp}
+              style={{
+                touchAction: "none",
+                transform: `translate(${pipDragDelta.x}px, ${pipDragDelta.y}px)`,
+              }}
+              className={`fixed ${pipCornerPosClass[pipCorner]} z-30 flex items-center gap-2 p-1.5 rounded-2xl border border-zinc-700 bg-[#10141c]/95 backdrop-blur-md shadow-2xl`}
+            >
+              {miniSlots.map((slotId, idx) => (
+                <button
+                  key={slotId}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!pipDragRef.current.moved) {
+                      handleSwapSlot(idx);
+                    }
+                  }}
+                  className={`relative w-28 h-18 rounded-xl overflow-hidden bg-[#141820] cursor-pointer transition ${
+                    isSlotSpeaking(slotId)
+                      ? "border-2 border-emerald-400"
+                      : "border-2 border-zinc-300"
+                  }`}
+                >
+                  {renderSlotVisual(slotId, false)}
+                </button>
+              ))}
+
+              <div className="flex flex-col gap-1.5 px-0.5">
+                <button
+                  type="button"
+                  onClick={cyclePipCorner}
+                  title="Cambiar de esquina"
+                  className="w-7 h-7 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center justify-center cursor-pointer"
+                >
+                  <i className="bi bi-arrows-move text-xs" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPipMinimized(true);
+                  }}
+                  title="Ocultar miniaturas"
+                  className="w-7 h-7 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center justify-center cursor-pointer"
+                >
+                  <i className="bi bi-eye-slash text-xs" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        /* ==================== MODE C3: DESKTOP SCREEN SHARE + CLICK-TO-SWAP FLOATING TILES ==================== */
+        <div
+          onClick={() => {
+            if (menuOpen) setMenuOpen(false);
+          }}
+          className="relative w-full h-full bg-[#07090c]"
+        >
+          {/* Fullscreen Stage */}
+          <div className="w-full h-full">
+            {renderSlotVisual(mainSlot, true)}
+          </div>
+
+          {/* Floating Bottom Miniatures with Exact Slot Swap */}
+          {pipMinimized ? (
+            <button
+              type="button"
+              onClick={() => setPipMinimized(false)}
+              className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full border border-zinc-600 bg-[#141820]/90 hover:bg-zinc-800 text-xs font-medium text-zinc-200 shadow-xl flex items-center gap-2 cursor-pointer transition"
+            >
+              <i className="bi bi-eye" />
+              <span>Mostrar miniaturas</span>
+            </button>
+          ) : (
+            <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3">
+              {miniSlots.map((slotId, idx) => (
+                <button
+                  key={slotId}
+                  type="button"
+                  onClick={() => handleSwapSlot(idx)}
+                  title="Haz clic para intercambiar con la pantalla principal"
+                  className={`relative w-44 h-28 rounded-xl overflow-hidden bg-[#141820] shadow-2xl cursor-pointer transition transform hover:scale-105 ${
+                    isSlotSpeaking(slotId)
+                      ? "border-2 border-emerald-400 ring-2 ring-emerald-500/25"
+                      : "border-2 border-zinc-200"
+                  }`}
+                >
+                  {renderSlotVisual(slotId, false)}
+                </button>
+              ))}
+
+              <button
+                type="button"
+                onClick={() => setPipMinimized(true)}
+                title="Ocultar miniaturas temporalmente"
+                className="w-8 h-8 rounded-full border border-zinc-700 bg-[#141820]/90 hover:bg-zinc-800 text-zinc-300 flex items-center justify-center shadow-lg cursor-pointer transition"
+              >
+                <i className="bi bi-eye-slash text-xs" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
