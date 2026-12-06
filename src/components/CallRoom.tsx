@@ -233,6 +233,10 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
 
   // Dynamic Mesa code (in case host retries on rare collision)
   const [mesaCode, setMesaCode] = useState(session.mesaCode);
+  const mesaCodeRef = useRef(session.mesaCode);
+  const roleRef = useRef<"host" | "guest">(session.role);
+  const promoteToHostRef = useRef<(() => void) | null>(null);
+  const takeoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Device & Responsive state
   const [isTouchDevice, setIsTouchDevice] = useState(false);
@@ -481,6 +485,35 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         conn.on("open", handleOpen);
       }
 
+      const cleanupPartnerState = () => {
+        dataConnRef.current = null;
+        remotePeerIdRef.current = null;
+        if (mediaCallRef.current) {
+          try {
+            mediaCallRef.current.close();
+          } catch {
+            // Ignore
+          }
+          mediaCallRef.current = null;
+        }
+        setRemoteConnected(false);
+        setRemoteMediaStream(null);
+        setRemoteScreenStream(null);
+        setRemoteProfile({
+          name: "Esperando...",
+          avatar: null,
+          micOn: false,
+          camOn: false,
+          screenOn: false,
+          speaking: false,
+        });
+
+        // If we were the guest and the host left, automatically inherit Host role so # Mesa stays alive!
+        if (roleRef.current === "guest" && !exitingRef.current) {
+          promoteToHostRef.current?.();
+        }
+      };
+
       conn.on("data", (raw) => {
         const pkt = raw as DataPacket;
         if (!pkt || typeof pkt !== "object") return;
@@ -501,27 +534,15 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             onExit("El número de mesa es inválido");
           }
         } else if (pkt.type === "leave") {
-          setRemoteConnected(false);
-          setRemoteMediaStream(null);
-          setRemoteScreenStream(null);
-          setRemoteProfile({
-            name: "Esperando...",
-            avatar: null,
-            micOn: false,
-            camOn: false,
-            screenOn: false,
-            speaking: false,
-          });
+          if (dataConnRef.current === conn) {
+            cleanupPartnerState();
+          }
         }
       });
 
       const handleDisconnect = () => {
         if (dataConnRef.current === conn) {
-          dataConnRef.current = null;
-          remotePeerIdRef.current = null;
-          setRemoteConnected(false);
-          setRemoteMediaStream(null);
-          setRemoteScreenStream(null);
+          cleanupPartnerState();
         }
       };
 
@@ -629,9 +650,17 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       const { Peer } = await import("peerjs");
       if (cancelled) return;
 
-      const startPeer = (codeToUse: string) => {
-        const peerId =
-          session.role === "host" ? getHostPeerId(codeToUse) : undefined;
+      const startPeer = (
+        codeToUse: string,
+        mode: "initial-host" | "guest" | "takeover-host",
+        takeoverAttempt = 0
+      ) => {
+        if (cancelled || exitingRef.current) return;
+
+        const isHostMode = mode === "initial-host" || mode === "takeover-host";
+        roleRef.current = isHostMode ? "host" : "guest";
+
+        const peerId = isHostMode ? getHostPeerId(codeToUse) : undefined;
         const peer = peerId
           ? new Peer(peerId, {
               debug: 0,
@@ -645,20 +674,44 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         peerRef.current = peer;
 
         peer.on("error", (err: { type?: string }) => {
-          if (cancelled || exitingRef.current) return;
-          if (session.role === "host" && err.type === "unavailable-id") {
-            // Ultra-rare 4-digit collision -> pick a fresh code seamlessly
+          if (cancelled || exitingRef.current || peerRef.current !== peer) {
+            return;
+          }
+          if (mode === "initial-host" && err.type === "unavailable-id") {
+            // Ultra-rare 4-digit collision on brand-new mesa creation -> pick a fresh code
             try {
               peer.destroy();
             } catch {
               // Ignore
             }
             const nextCode = generateMesaCode();
+            mesaCodeRef.current = nextCode;
             setMesaCode(nextCode);
-            startPeer(nextCode);
+            startPeer(nextCode, "initial-host");
             return;
           }
-          if (session.role === "guest" && err.type === "peer-unavailable") {
+          if (mode === "takeover-host" && err.type === "unavailable-id") {
+            // Departing host's old socket is still releasing on PeerJS Cloud -> retry same mesaCode!
+            try {
+              peer.destroy();
+            } catch {
+              // Ignore
+            }
+            if (takeoverAttempt < 16) {
+              if (takeoverTimerRef.current) {
+                clearTimeout(takeoverTimerRef.current);
+              }
+              takeoverTimerRef.current = setTimeout(() => {
+                startPeer(codeToUse, "takeover-host", takeoverAttempt + 1);
+              }, 500);
+            }
+            return;
+          }
+          if (
+            mode === "guest" &&
+            err.type === "peer-unavailable" &&
+            !remotePeerIdRef.current
+          ) {
             exitingRef.current = true;
             onExit("El número de mesa es inválido");
           }
@@ -710,8 +763,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         });
 
         peer.on("open", () => {
-          if (cancelled) return;
-          if (session.role === "guest") {
+          if (cancelled || peerRef.current !== peer) return;
+          if (mode === "guest") {
             const hostPeerId = getHostPeerId(codeToUse);
             const dConn = peer.connect(hostPeerId, { reliable: true });
             setupDataConnection(dConn);
@@ -726,13 +779,42 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         });
       };
 
-      startPeer(session.mesaCode);
+      promoteToHostRef.current = () => {
+        if (cancelled || exitingRef.current) return;
+        roleRef.current = "host";
+        const oldPeer = peerRef.current;
+        peerRef.current = null;
+        try {
+          oldPeer?.destroy();
+        } catch {
+          // Ignore
+        }
+        startPeer(mesaCodeRef.current, "takeover-host", 0);
+      };
+
+      startPeer(
+        session.mesaCode,
+        session.role === "host" ? "initial-host" : "guest"
+      );
     };
+
+    const handleBeforeUnload = () => {
+      exitingRef.current = true;
+      sendPacket({ type: "leave" });
+      try {
+        peerRef.current?.destroy();
+      } catch {
+        // Ignore
+      }
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
 
     init();
 
     return () => {
       cancelled = true;
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      if (takeoverTimerRef.current) clearTimeout(takeoverTimerRef.current);
       sendPacket({ type: "leave" });
       voiceProcRef.current?.destroy();
       silentAudioCleanupRef.current?.();

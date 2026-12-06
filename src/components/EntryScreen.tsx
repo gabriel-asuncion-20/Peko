@@ -112,7 +112,7 @@ export default function EntryScreen({
     });
   };
 
-  const probeMesaExists = async (code: string): Promise<boolean> => {
+  const probeOnce = async (code: string): Promise<boolean> => {
     const { Peer } = await import("peerjs");
     return new Promise<boolean>((resolve) => {
       let settled = false;
@@ -134,7 +134,7 @@ export default function EntryScreen({
 
       const timer = setTimeout(() => {
         finish(false);
-      }, 4500);
+      }, 4000);
 
       peer.on("error", () => {
         finish(false);
@@ -163,6 +163,14 @@ export default function EntryScreen({
         });
       });
     });
+  };
+
+  const probeMesaExists = async (code: string): Promise<boolean> => {
+    const firstTry = await probeOnce(code);
+    if (firstTry) return true;
+    // Brief retry in case the remaining participant is mid-takeover after previous host left
+    await new Promise((r) => setTimeout(r, 650));
+    return probeOnce(code);
   };
 
   const handleJoinMesa = async (e?: React.FormEvent) => {
