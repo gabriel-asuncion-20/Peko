@@ -112,15 +112,20 @@ export default function EntryScreen({
     });
   };
 
-  const probeOnce = async (code: string): Promise<boolean> => {
+  type ProbeOutcome =
+    | { status: "ok"; targetPeerId: string }
+    | { status: "full" }
+    | { status: "invalid" };
+
+  const probeOnce = async (code: string): Promise<ProbeOutcome> => {
     const { Peer } = await import("peerjs");
-    return new Promise<boolean>((resolve) => {
+    return new Promise<ProbeOutcome>((resolve) => {
       let settled = false;
       const peer = new Peer({
         debug: 0,
       });
 
-      const finish = (ok: boolean) => {
+      const finish = (outcome: ProbeOutcome) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -129,15 +134,15 @@ export default function EntryScreen({
         } catch {
           // Ignore
         }
-        resolve(ok);
+        resolve(outcome);
       };
 
       const timer = setTimeout(() => {
-        finish(false);
+        finish({ status: "invalid" });
       }, 4000);
 
       peer.on("error", () => {
-        finish(false);
+        finish({ status: "invalid" });
       });
 
       peer.on("open", () => {
@@ -147,27 +152,39 @@ export default function EntryScreen({
           metadata: { probe: true },
         });
 
-        conn.on("open", () => {
-          finish(true);
-        });
-
         conn.on("data", (data) => {
-          const pkt = data as { type?: string } | null;
-          if (pkt?.type === "room-full") {
-            finish(false);
+          const pkt = data as {
+            type?: string;
+            status?: string;
+            targetPeerId?: string;
+          } | null;
+          if (!pkt) return;
+          if (
+            pkt.type === "room-full" ||
+            (pkt.type === "probe-result" && pkt.status === "full")
+          ) {
+            finish({ status: "full" });
+            return;
+          }
+          if (
+            pkt.type === "probe-result" &&
+            pkt.status === "ok" &&
+            pkt.targetPeerId
+          ) {
+            finish({ status: "ok", targetPeerId: pkt.targetPeerId });
           }
         });
 
         conn.on("error", () => {
-          finish(false);
+          finish({ status: "invalid" });
         });
       });
     });
   };
 
-  const probeMesaExists = async (code: string): Promise<boolean> => {
+  const probeMesaStatus = async (code: string): Promise<ProbeOutcome> => {
     const firstTry = await probeOnce(code);
-    if (firstTry) return true;
+    if (firstTry.status !== "invalid") return firstTry;
     // Brief retry in case the remaining participant is mid-takeover after previous host left
     await new Promise((r) => setTimeout(r, 650));
     return probeOnce(code);
@@ -184,10 +201,15 @@ export default function EntryScreen({
     }
 
     setCheckingMesa(true);
-    const exists = await probeMesaExists(cleanCode);
+    const probe = await probeMesaStatus(cleanCode);
     setCheckingMesa(false);
 
-    if (!exists) {
+    if (probe.status === "full") {
+      showError("Esta mesa está llena");
+      return;
+    }
+
+    if (probe.status !== "ok") {
       showError("El número de mesa es inválido");
       return;
     }
@@ -196,6 +218,7 @@ export default function EntryScreen({
     onStartSession({
       mesaCode: cleanCode,
       role: "guest",
+      initialTargetPeerId: probe.targetPeerId,
       userName,
       avatar,
     });
