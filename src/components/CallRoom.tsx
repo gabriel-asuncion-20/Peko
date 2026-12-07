@@ -1885,9 +1885,9 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
 
   const pipCornerPosClass: Record<PipCorner, string> = {
     tl: "top-3 left-3",
-    tr: "top-3 right-8",
-    bl: "bottom-3 left-3",
-    br: "bottom-3 right-8",
+    tr: "top-3 right-3",
+    bl: "bottom-20 left-3",
+    br: "bottom-20 right-3",
   };
 
   const allCamerasOffDuringScreen = anyScreenOn && miniSlots.length === 0;
@@ -1943,6 +1943,217 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
   };
 
   const avatarSizing = getRegularAvatarSize();
+  const isImmersiveStage = anyScreenOn || !!expandedCamSlot;
+
+  // Reusable Bottom-Center Icon-Only Control Dock (positioned exactly where user's arrow points)
+  const renderBottomIconDock = (autoHideOnImmersive: boolean) => (
+    <div
+      className={`group/dock fixed bottom-0 inset-x-0 mx-auto w-fit max-w-[96vw] z-50 flex flex-col items-center justify-end pb-4 pt-6 px-3 ${
+        autoHideOnImmersive && isTouchDevice && !touchUsersVisible && !menuOpen
+          ? "pointer-events-none"
+          : ""
+      }`}
+    >
+      {/* Compact Quality Popover above sliders icon */}
+      {menuOpen && canShareScreen && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="mb-2.5 p-2 rounded-2xl border border-zinc-700 bg-[#12161e]/95 backdrop-blur-md shadow-2xl grid grid-cols-2 gap-1.5 w-56"
+        >
+          {SCREEN_QUALITY_PRESETS.map((preset) => {
+            const active = screenQuality === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => {
+                  void handleChangeScreenQuality(preset.id);
+                  setMenuOpen(false);
+                }}
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer border ${
+                  active
+                    ? "bg-sky-500 text-zinc-950 border-sky-400 font-semibold"
+                    : "bg-zinc-800/80 border-zinc-700/70 hover:bg-zinc-700 text-zinc-200"
+                }`}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Icon-Only Pill Bar */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`flex items-center gap-2 sm:gap-2.5 px-3 py-2 rounded-full border border-zinc-700/90 bg-[#12161e]/95 backdrop-blur-md shadow-2xl transition-opacity duration-200 ${
+          !autoHideOnImmersive || menuOpen
+            ? "opacity-100"
+            : isTouchDevice
+            ? touchUsersVisible
+              ? "opacity-100"
+              : "opacity-0"
+            : "opacity-0 group-hover/dock:opacity-100"
+        }`}
+      >
+        {/* 1. Microphone */}
+        <button
+          type="button"
+          onClick={handleToggleMic}
+          title={micOn ? "Silenciar micrófono" : "Activar micrófono"}
+          aria-label={micOn ? "Silenciar micrófono" : "Activar micrófono"}
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+            micOn
+              ? "bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
+              : "bg-red-500/20 border border-red-500/50 text-red-400 hover:bg-red-500/30"
+          }`}
+        >
+          <i
+            className={`bi ${
+              micOn ? "bi-mic-fill" : "bi-mic-mute-fill"
+            } text-base sm:text-lg`}
+          />
+        </button>
+
+        {/* 2. Noise Suppression (Discord Voice Gate) */}
+        <button
+          type="button"
+          onClick={handleToggleNoiseGate}
+          title={
+            noiseGateOn
+              ? "Supresión de ruido: Activa"
+              : "Supresión de ruido: Desactivada"
+          }
+          aria-label="Supresión de ruido"
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+            noiseGateOn
+              ? "bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/30"
+              : "bg-zinc-800 hover:bg-zinc-700 text-zinc-400"
+          }`}
+        >
+          <i className="bi bi-soundwave text-base sm:text-lg" />
+        </button>
+
+        {/* 3. Camera */}
+        <button
+          type="button"
+          onClick={() => handleToggleCam()}
+          title={camOn ? "Apagar cámara" : "Encender cámara"}
+          aria-label={camOn ? "Apagar cámara" : "Encender cámara"}
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+            camOn
+              ? "bg-sky-500 text-zinc-950 hover:bg-sky-400"
+              : "bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
+          }`}
+        >
+          <i
+            className={`bi ${
+              camOn ? "bi-camera-video-fill" : "bi-camera-video-off-fill"
+            } text-base sm:text-lg`}
+          />
+        </button>
+
+        {/* Mobile Flip Camera (only when touch + camOn) */}
+        {isTouchDevice && camOn && (
+          <button
+            type="button"
+            onClick={handleFlipMobileCamera}
+            title="Girar cámara"
+            aria-label="Girar cámara"
+            className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-100 flex items-center justify-center transition cursor-pointer"
+          >
+            <i className="bi bi-arrow-repeat text-base sm:text-lg" />
+          </button>
+        )}
+
+        {/* 4. Screen Share + 5. Quality Sliders (PC) */}
+        {canShareScreen && (
+          <>
+            <button
+              type="button"
+              onClick={handleToggleScreenShare}
+              title={
+                myScreenOn ? "Dejar de compartir pantalla" : "Compartir pantalla"
+              }
+              aria-label={
+                myScreenOn ? "Dejar de compartir pantalla" : "Compartir pantalla"
+              }
+              className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+                myScreenOn
+                  ? "bg-emerald-400 text-zinc-950 hover:bg-emerald-300"
+                  : "bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
+              }`}
+            >
+              <i className="bi bi-display text-base sm:text-lg" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMenuOpen((prev) => !prev)}
+              title={`Calidad de transmisión (${
+                getQualityPreset(screenQuality).label
+              })`}
+              aria-label="Calidad de transmisión"
+              className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+                menuOpen
+                  ? "bg-zinc-100 text-zinc-950"
+                  : "bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+              }`}
+            >
+              <i className="bi bi-sliders text-base sm:text-lg" />
+            </button>
+          </>
+        )}
+
+        {/* 6. Copy # Mesa */}
+        <button
+          type="button"
+          onClick={handleCopyMesa}
+          title={`Mesa #${mesaCode} (${totalUsers}/${MAX_MESA_USERS}) · Copiar código`}
+          aria-label="Copiar número de mesa"
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+            copiedCode
+              ? "bg-emerald-500/20 border border-emerald-400/60 text-emerald-400"
+              : "bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+          }`}
+        >
+          <i
+            className={`bi ${
+              copiedCode ? "bi-check2" : "bi-clipboard"
+            } text-base sm:text-lg`}
+          />
+        </button>
+
+        {/* 7. Fullscreen */}
+        <button
+          type="button"
+          onClick={handleToggleFullscreen}
+          title={
+            isFullscreen ? "Salir de pantalla completa" : "Pantalla completa"
+          }
+          aria-label="Pantalla completa"
+          className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center justify-center transition cursor-pointer"
+        >
+          <i
+            className={`bi ${
+              isFullscreen ? "bi-fullscreen-exit" : "bi-fullscreen"
+            } text-sm sm:text-base`}
+          />
+        </button>
+
+        {/* 8. Leave Mesa */}
+        <button
+          type="button"
+          onClick={handleLeave}
+          title="Salir de la mesa"
+          aria-label="Salir de la mesa"
+          className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-red-500/90 hover:bg-red-500 text-white flex items-center justify-center transition cursor-pointer"
+        >
+          <i className="bi bi-telephone-x-fill text-sm sm:text-base" />
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <div
@@ -1963,231 +2174,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         </div>
       )}
 
-      {/* Top-Right Docked Handle + Control Mini-Modal */}
-      <div
-        onMouseEnter={() => {
-          if (!isTouchDevice) setMenuOpen(true);
-        }}
-        onMouseLeave={() => {
-          if (!isTouchDevice) setMenuOpen(false);
-        }}
-        className="fixed top-4 right-0 z-50 flex items-start"
-      >
-        <div
-          className={`transition-all duration-150 mr-1.5 p-3 rounded-2xl border-2 border-zinc-200 bg-[#12161e]/95 backdrop-blur-md shadow-2xl w-60 space-y-2 text-xs sm:text-sm ${
-            menuOpen
-              ? "opacity-100 translate-x-0 pointer-events-auto"
-              : "opacity-0 translate-x-3 pointer-events-none"
-          }`}
-        >
-          {/* Mesa Code + Participant Count (1..10) */}
-          <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
-            <div className="flex items-center gap-1.5">
-              <span className="font-semibold text-zinc-100">
-                Mesa #{mesaCode}
-              </span>
-              <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[11px] font-mono text-zinc-400">
-                {totalUsers}/{MAX_MESA_USERS}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={handleCopyMesa}
-              className="px-2 py-0.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-sky-400 text-xs font-medium flex items-center gap-1 cursor-pointer transition"
-            >
-              <i className={`bi ${copiedCode ? "bi-check2" : "bi-clipboard"}`} />
-              <span>{copiedCode ? "Copiado" : "Copiar"}</span>
-            </button>
-          </div>
-
-          {/* Microphone Toggle */}
-          <button
-            type="button"
-            onClick={handleToggleMic}
-            className={`w-full px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
-              micOn
-                ? "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100"
-                : "bg-red-500/15 border border-red-500/40 text-red-300"
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              <i
-                className={`bi ${
-                  micOn ? "bi-mic-fill" : "bi-mic-mute-fill"
-                } text-sm`}
-              />
-              <span>Micrófono</span>
-            </span>
-            <span className="font-mono text-xs">{micOn ? "ON" : "OFF"}</span>
-          </button>
-
-          {/* Discord-style Noise Suppression & Voice Gate Toggle */}
-          <button
-            type="button"
-            onClick={handleToggleNoiseGate}
-            title="Solo activa el micrófono cuando detecta voz y filtra ruido de fondo"
-            className={`w-full px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
-              noiseGateOn
-                ? "bg-emerald-500/15 border border-emerald-400/50 text-emerald-300"
-                : "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300"
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              <i className="bi bi-soundwave text-sm" />
-              <span>Supresión de ruido</span>
-            </span>
-            <span className="font-mono text-xs">
-              {noiseGateOn ? "ON" : "OFF"}
-            </span>
-          </button>
-
-          {/* Camera Toggle (+ Flip on Mobile) */}
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => handleToggleCam()}
-              className={`flex-1 px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
-                camOn
-                  ? "bg-sky-500 text-zinc-950 font-semibold"
-                  : "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100"
-              }`}
-            >
-              <span className="flex items-center gap-2">
-                <i
-                  className={`bi ${
-                    camOn
-                      ? "bi-camera-video-fill"
-                      : "bi-camera-video-off-fill"
-                  } text-sm`}
-                />
-                <span>Cámara</span>
-              </span>
-              <span className="font-mono text-xs">{camOn ? "ON" : "OFF"}</span>
-            </button>
-
-            {isTouchDevice && camOn && (
-              <button
-                type="button"
-                onClick={handleFlipMobileCamera}
-                title="Cambiar cámara frontal/trasera"
-                className="px-2.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer transition"
-              >
-                <i className="bi bi-arrow-repeat text-sm" />
-              </button>
-            )}
-          </div>
-
-          {/* Screen Share Toggle + Quality Presets */}
-          {canShareScreen && (
-            <>
-              <button
-                type="button"
-                onClick={handleToggleScreenShare}
-                className={`w-full px-3 py-2 rounded-xl flex items-center justify-between font-medium transition cursor-pointer ${
-                  myScreenOn
-                    ? "bg-emerald-400 text-zinc-950 font-semibold"
-                    : "bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100"
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <i className="bi bi-display text-sm" />
-                  <span>
-                    {myScreenOn ? "Dejar de compartir" : "Compartir pantalla"}
-                  </span>
-                </span>
-              </button>
-
-              <div className="space-y-1.5 pt-1 border-t border-zinc-800/80">
-                <div className="flex items-center gap-1.5 text-xs text-zinc-400 px-0.5">
-                  <i className="bi bi-sliders text-xs" />
-                  <span>Calidad de transmisión</span>
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {SCREEN_QUALITY_PRESETS.map((preset) => {
-                    const active = screenQuality === preset.id;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => handleChangeScreenQuality(preset.id)}
-                        className={`px-2 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer border ${
-                          active
-                            ? "bg-sky-500 text-zinc-950 border-sky-400 font-semibold"
-                            : "bg-zinc-800/80 border-zinc-700/70 hover:bg-zinc-700 text-zinc-200"
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* Fullscreen Toggle */}
-          <button
-            type="button"
-            onClick={handleToggleFullscreen}
-            className="w-full px-3 py-2 rounded-xl bg-zinc-800/90 hover:bg-zinc-700 text-zinc-100 flex items-center justify-between font-medium transition cursor-pointer"
-          >
-            <span className="flex items-center gap-2">
-              <i
-                className={`bi ${
-                  isFullscreen ? "bi-fullscreen-exit" : "bi-fullscreen"
-                } text-sm`}
-              />
-              <span>
-                {isFullscreen ? "Salir pantalla completa" : "Pantalla completa"}
-              </span>
-            </span>
-          </button>
-
-          {/* Leave Mesa */}
-          <button
-            type="button"
-            onClick={handleLeave}
-            className="w-full px-3 py-2 rounded-xl border border-red-500/80 text-red-400 hover:bg-red-500/15 flex items-center justify-center gap-2 font-semibold transition cursor-pointer mt-1"
-          >
-            <i className="bi bi-box-arrow-right text-sm" />
-            <span>Salir de mesa</span>
-          </button>
-        </div>
-
-        {/* Right-edge Docked Vertical Handle */}
-        <button
-          type="button"
-          aria-label="Controles de llamada"
-          onClick={(e) => {
-            e.stopPropagation();
-            setMenuOpen((prev) => !prev);
-          }}
-          className={`w-6 py-3.5 rounded-l-lg border-2 border-r-0 border-zinc-200 ${
-            menuOpen ? "bg-zinc-100" : "bg-[#141820]"
-          } flex flex-col items-center justify-center gap-1.5 shadow-lg cursor-pointer transition`}
-        >
-          <span
-            className={`w-3 h-0.5 rounded-full ${
-              menuOpen ? "bg-zinc-950" : "bg-zinc-200"
-            }`}
-          />
-          <span
-            className={`w-3 h-0.5 rounded-full ${
-              menuOpen ? "bg-zinc-950" : "bg-zinc-200"
-            }`}
-          />
-          <span
-            className={`w-3 h-0.5 rounded-full ${
-              menuOpen ? "bg-zinc-950" : "bg-zinc-200"
-            }`}
-          />
-          <span
-            className={`w-3 h-0.5 rounded-full ${
-              menuOpen ? "bg-zinc-950" : "bg-zinc-200"
-            }`}
-          />
-        </button>
-      </div>
+      {/* Bottom-Center Icon-Only Control Dock */}
+      {!requestingPerms && renderBottomIconDock(isImmersiveStage)}
 
       {/* Main Content Stage */}
       {requestingPerms ? (
@@ -2248,7 +2236,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           {/* Other active cameras as swap strip, or hover/tap avatars if no other camera is ON */}
           {activeRegularCams.filter((p) => p.peerId !== expandedCamSlot)
             .length > 0 ? (
-            <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 max-w-[92vw] overflow-x-auto px-2 py-1">
+            <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 max-w-[92vw] overflow-x-auto px-2 py-1">
               {activeRegularCams
                 .filter((p) => p.peerId !== expandedCamSlot)
                 .map((p) => {
@@ -2274,7 +2262,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             </div>
           ) : (
             <div
-              className={`group/bottom fixed bottom-0 inset-x-0 mx-auto w-fit max-w-[92vw] h-20 z-30 flex items-end justify-center pb-4 ${
+              className={`group/bottom fixed bottom-18 inset-x-0 mx-auto w-fit max-w-[92vw] h-16 z-30 flex items-end justify-center pb-2 ${
                 isTouchDevice && !touchUsersVisible ? "pointer-events-none" : ""
               }`}
             >
@@ -2310,7 +2298,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           onClick={() => {
             if (menuOpen) setMenuOpen(false);
           }}
-          className="w-full h-full flex items-center justify-center p-4 sm:p-8 overflow-y-auto"
+          className="w-full h-full flex items-center justify-center p-4 sm:p-8 pb-22 sm:pb-24 overflow-y-auto"
         >
           <div className={getRegularGridClasses()}>
             {participants.map((p) => {
@@ -2436,7 +2424,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           </PinchZoomStage>
 
           <div
-            className={`group/bottom fixed bottom-0 inset-x-0 mx-auto w-fit max-w-[94vw] min-w-[240px] h-20 z-30 flex items-end justify-center pb-4 ${
+            className={`group/bottom fixed bottom-18 inset-x-0 mx-auto w-fit max-w-[94vw] min-w-[240px] h-16 z-30 flex items-end justify-center pb-2 ${
               isTouchDevice && !touchUsersVisible ? "pointer-events-none" : ""
             }`}
           >
@@ -2469,9 +2457,13 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         /* ==================== MODE C1: PORTRAIT MOBILE SCREEN SHARE + ACTIVE CAMERAS ==================== */
         <div
           onClick={() => {
-            if (menuOpen) setMenuOpen(false);
+            if (isTouchDevice) {
+              triggerTouchUsersReveal();
+            } else if (menuOpen) {
+              setMenuOpen(false);
+            }
           }}
-          className="w-full h-full flex flex-col justify-between bg-[#07090c] p-2.5 gap-2.5"
+          className="w-full h-full flex flex-col justify-between bg-[#07090c] p-2.5 pb-18 gap-2.5"
         >
           <div
             className={`relative flex-1 min-h-0 w-full rounded-xl overflow-hidden bg-[#0b0d11] ${
@@ -2506,7 +2498,11 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         /* ==================== MODE C2: MOBILE LANDSCAPE / FULLSCREEN + FLOATING PIP ==================== */
         <div
           onClick={() => {
-            if (menuOpen) setMenuOpen(false);
+            if (isTouchDevice) {
+              triggerTouchUsersReveal();
+            } else if (menuOpen) {
+              setMenuOpen(false);
+            }
           }}
           className="relative w-full h-full bg-[#07090c]"
         >
@@ -2597,13 +2593,13 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             <button
               type="button"
               onClick={() => setPipMinimized(false)}
-              className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full border border-zinc-600 bg-[#141820]/90 hover:bg-zinc-800 text-xs font-medium text-zinc-200 shadow-xl flex items-center gap-2 cursor-pointer transition"
+              className="fixed bottom-20 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full border border-zinc-600 bg-[#141820]/90 hover:bg-zinc-800 text-xs font-medium text-zinc-200 shadow-xl flex items-center gap-2 cursor-pointer transition"
             >
               <i className="bi bi-eye" />
               <span>Mostrar miniaturas ({miniSlots.length})</span>
             </button>
           ) : (
-            <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 max-w-[94vw] overflow-x-auto px-2 py-1">
+            <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 max-w-[94vw] overflow-x-auto px-2 py-1">
               {miniSlots.map((slotId, idx) => (
                 <button
                   key={slotId}
