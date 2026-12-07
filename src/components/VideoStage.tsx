@@ -45,23 +45,104 @@ export function StreamVideo({
 
 interface StreamAudioProps {
   stream: MediaStream | null;
+  volumePct?: number;
 }
 
-export function StreamAudio({ stream }: StreamAudioProps) {
+export function StreamAudio({ stream, volumePct = 100 }: StreamAudioProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const ctxRef = useRef<AudioContext | null>(null);
+  const gainRef = useRef<GainNode | null>(null);
+  const usingWebAudioRef = useRef<boolean>(false);
+  const volumeRef = useRef<number>(volumePct);
+  volumeRef.current = volumePct;
 
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    if (el.srcObject !== stream) {
-      el.srcObject = stream;
+
+    if (!stream || stream.getAudioTracks().length === 0) {
+      el.srcObject = null;
+      return;
     }
-    if (stream) {
-      el.play().catch(() => {
-        // Will play upon user gesture if blocked
-      });
+
+    el.srcObject = stream;
+
+    let source: MediaStreamAudioSourceNode | null = null;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      if (!ctxRef.current || ctxRef.current.state === "closed") {
+        ctxRef.current = new AudioCtx({ latencyHint: "interactive" });
+      }
+      const ctx = ctxRef.current;
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+      const gain = ctx.createGain();
+      gain.gain.value = Math.max(0, Math.min(2, volumeRef.current / 100));
+      source = ctx.createMediaStreamSource(stream);
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      gainRef.current = gain;
+      usingWebAudioRef.current = true;
+      el.muted = true;
+    } catch {
+      usingWebAudioRef.current = false;
+      el.muted = false;
+      el.volume = Math.max(0, Math.min(1, volumeRef.current / 100));
     }
+
+    el.play().catch(() => {});
+
+    const resumeCtx = () => {
+      if (ctxRef.current && ctxRef.current.state === "suspended") {
+        ctxRef.current.resume().catch(() => {});
+      }
+    };
+    window.addEventListener("pointerdown", resumeCtx);
+    window.addEventListener("keydown", resumeCtx);
+
+    return () => {
+      window.removeEventListener("pointerdown", resumeCtx);
+      window.removeEventListener("keydown", resumeCtx);
+      try {
+        source?.disconnect();
+        gainRef.current?.disconnect();
+      } catch {
+        // Ignore
+      }
+      gainRef.current = null;
+    };
   }, [stream]);
+
+  useEffect(() => {
+    const clamped = Math.max(0, Math.min(2, volumePct / 100));
+    if (usingWebAudioRef.current && gainRef.current && ctxRef.current) {
+      if (ctxRef.current.state === "suspended") {
+        ctxRef.current.resume().catch(() => {});
+      }
+      gainRef.current.gain.setTargetAtTime(
+        clamped,
+        ctxRef.current.currentTime,
+        0.015
+      );
+    } else if (audioRef.current) {
+      audioRef.current.muted = volumePct <= 0;
+      audioRef.current.volume = Math.max(0, Math.min(1, clamped));
+    }
+  }, [volumePct]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        void ctxRef.current?.close();
+      } catch {
+        // Ignore
+      }
+    };
+  }, []);
 
   return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
 }

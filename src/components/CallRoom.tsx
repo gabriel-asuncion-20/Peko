@@ -76,6 +76,8 @@ const SCREEN_QUALITY_PRESETS: ScreenQualityPreset[] = [
 
 const STORAGE_QUALITY_KEY = "peko_screen_quality_v1";
 const STORAGE_NOISE_GATE_KEY = "peko_noise_gate_v1";
+const STORAGE_VOICE_VOL_KEY = "peko_voice_vol_v1";
+const STORAGE_STREAM_VOL_KEY = "peko_stream_vol_v1";
 
 function getQualityPreset(id: ScreenQualityId): ScreenQualityPreset {
   return (
@@ -300,6 +302,12 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
 
   // Controls & Overlays
   const [menuOpen, setMenuOpen] = useState(false);
+  const [volumeOpen, setVolumeOpen] = useState(false);
+  const [voiceVolume, setVoiceVolume] = useState(100);
+  const voiceVolRef = useRef<number>(100);
+  const prevVoiceVolRef = useRef<number>(100);
+  const [streamVolume, setStreamVolume] = useState(100);
+  const prevStreamVolRef = useRef<number>(100);
   const [copiedCode, setCopiedCode] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [touchUsersVisible, setTouchUsersVisible] = useState(false);
@@ -476,6 +484,23 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         const enabled = savedGate === "1";
         setNoiseGateOn(enabled);
         noiseGateRef.current = enabled;
+      }
+      const savedVVol = localStorage.getItem(STORAGE_VOICE_VOL_KEY);
+      if (savedVVol !== null) {
+        const num = Number(savedVVol);
+        if (!Number.isNaN(num) && num >= 0 && num <= 200) {
+          setVoiceVolume(num);
+          voiceVolRef.current = num;
+          if (num > 0) prevVoiceVolRef.current = num;
+        }
+      }
+      const savedSVol = localStorage.getItem(STORAGE_STREAM_VOL_KEY);
+      if (savedSVol !== null) {
+        const num = Number(savedSVol);
+        if (!Number.isNaN(num) && num >= 0 && num <= 200) {
+          setStreamVolume(num);
+          if (num > 0) prevStreamVolRef.current = num;
+        }
       }
     } catch {
       // Ignore
@@ -758,7 +783,10 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         myProfileRef.current.micOn = false;
       }
 
-      const mixer = new TreeAudioMixer(processedLocalAudio);
+      const mixer = new TreeAudioMixer(
+        processedLocalAudio,
+        voiceVolRef.current
+      );
       audioMixerRef.current = mixer;
       setRequestingPerms(false);
 
@@ -1682,9 +1710,34 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
     onExit();
   };
 
+  const handleChangeVoiceVolume = (nextVol: number) => {
+    const clamped = Math.max(0, Math.min(200, Math.round(nextVol)));
+    setVoiceVolume(clamped);
+    voiceVolRef.current = clamped;
+    if (clamped > 0) prevVoiceVolRef.current = clamped;
+    audioMixerRef.current?.setVoiceVolume(clamped);
+    try {
+      localStorage.setItem(STORAGE_VOICE_VOL_KEY, String(clamped));
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleChangeStreamVolume = (nextVol: number) => {
+    const clamped = Math.max(0, Math.min(200, Math.round(nextVol)));
+    setStreamVolume(clamped);
+    if (clamped > 0) prevStreamVolRef.current = clamped;
+    try {
+      localStorage.setItem(STORAGE_STREAM_VOL_KEY, String(clamped));
+    } catch {
+      // Ignore
+    }
+  };
+
   const triggerTouchUsersReveal = useCallback(() => {
-    if (menuOpen) {
+    if (menuOpen || volumeOpen) {
       setMenuOpen(false);
+      setVolumeOpen(false);
       return;
     }
     if (touchUsersVisible) {
@@ -1697,7 +1750,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
     touchUsersTimerRef.current = setTimeout(() => {
       setTouchUsersVisible(false);
     }, 3000);
-  }, [menuOpen, touchUsersVisible]);
+  }, [menuOpen, volumeOpen, touchUsersVisible]);
 
   // Active Screen Stream
   const activeScreenStream =
@@ -1946,14 +1999,111 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
   const isImmersiveStage = anyScreenOn || !!expandedCamSlot;
 
   // Reusable Bottom-Center Icon-Only Control Dock (positioned exactly where user's arrow points)
+  const anyPopoverOpen = menuOpen || volumeOpen;
+  const closePopovers = () => {
+    if (menuOpen) setMenuOpen(false);
+    if (volumeOpen) setVolumeOpen(false);
+  };
+
   const renderBottomIconDock = (autoHideOnImmersive: boolean) => (
     <div
       className={`group/dock fixed bottom-0 inset-x-0 mx-auto w-fit max-w-[96vw] z-50 flex flex-col items-center justify-end pb-4 pt-6 px-3 ${
-        autoHideOnImmersive && isTouchDevice && !touchUsersVisible && !menuOpen
+        autoHideOnImmersive &&
+        isTouchDevice &&
+        !touchUsersVisible &&
+        !anyPopoverOpen
           ? "pointer-events-none"
           : ""
       }`}
     >
+      {/* Volume Sliders Popover (Voice + Screen Transmission, 0% - 200%) */}
+      {volumeOpen && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="mb-2.5 p-3.5 rounded-2xl border border-zinc-700 bg-[#12161e]/95 backdrop-blur-md shadow-2xl w-64 space-y-3 text-xs"
+        >
+          {/* Voice Volume Row */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-zinc-200">
+              <button
+                type="button"
+                onClick={() =>
+                  handleChangeVoiceVolume(
+                    voiceVolume > 0 ? 0 : prevVoiceVolRef.current || 100
+                  )
+                }
+                title={
+                  voiceVolume > 0
+                    ? "Silenciar voces"
+                    : "Restaurar volumen de voces"
+                }
+                className="flex items-center gap-1.5 font-medium hover:text-white cursor-pointer"
+              >
+                <i
+                  className={`bi ${
+                    voiceVolume === 0
+                      ? "bi-volume-mute-fill text-red-400"
+                      : "bi-people-fill text-sky-400"
+                  } text-sm`}
+                />
+                <span>Voz de usuarios</span>
+              </button>
+              <span className="font-mono text-zinc-400">{voiceVolume}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={200}
+              step={1}
+              value={voiceVolume}
+              onChange={(e) => handleChangeVoiceVolume(Number(e.target.value))}
+              aria-label="Volumen de voz de los usuarios"
+              className="w-full cursor-pointer"
+            />
+          </div>
+
+          {/* Stream / Transmission Volume Row */}
+          <div className="space-y-1.5 pt-2 border-t border-zinc-800/80">
+            <div className="flex items-center justify-between text-zinc-200">
+              <button
+                type="button"
+                onClick={() =>
+                  handleChangeStreamVolume(
+                    streamVolume > 0 ? 0 : prevStreamVolRef.current || 100
+                  )
+                }
+                title={
+                  streamVolume > 0
+                    ? "Silenciar transmisión"
+                    : "Restaurar volumen de transmisión"
+                }
+                className="flex items-center gap-1.5 font-medium hover:text-white cursor-pointer"
+              >
+                <i
+                  className={`bi ${
+                    streamVolume === 0
+                      ? "bi-volume-mute-fill text-red-400"
+                      : "bi-display text-emerald-400"
+                  } text-sm`}
+                />
+                <span>Transmisión</span>
+              </button>
+              <span className="font-mono text-zinc-400">{streamVolume}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={200}
+              step={1}
+              value={streamVolume}
+              onChange={(e) => handleChangeStreamVolume(Number(e.target.value))}
+              aria-label="Volumen de la transmisión"
+              className="w-full cursor-pointer"
+            />
+          </div>
+        </div>
+      )}
+
       {/* Compact Quality Popover above sliders icon */}
       {menuOpen && canShareScreen && (
         <div
@@ -1986,8 +2136,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       {/* Icon-Only Pill Bar */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex items-center gap-2 sm:gap-2.5 px-3 py-2 rounded-full border border-zinc-700/90 bg-[#12161e]/95 backdrop-blur-md shadow-2xl transition-opacity duration-200 ${
-          !autoHideOnImmersive || menuOpen
+        className={`flex items-center gap-1.5 sm:gap-2.5 px-3 py-2 rounded-full border border-zinc-700/90 bg-[#12161e]/95 backdrop-blur-md shadow-2xl transition-opacity duration-200 ${
+          !autoHideOnImmersive || anyPopoverOpen
             ? "opacity-100"
             : isTouchDevice
             ? touchUsersVisible
@@ -2032,6 +2182,34 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           }`}
         >
           <i className="bi bi-soundwave text-base sm:text-lg" />
+        </button>
+
+        {/* 2b. Volume Control (Voice + Stream) */}
+        <button
+          type="button"
+          onClick={() => {
+            setMenuOpen(false);
+            setVolumeOpen((prev) => !prev);
+          }}
+          title={`Volumen (Voz ${voiceVolume}% · Transmisión ${streamVolume}%)`}
+          aria-label="Ajustar volumen de voz y transmisión"
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+            volumeOpen
+              ? "bg-zinc-100 text-zinc-950"
+              : voiceVolume === 0 && streamVolume === 0
+              ? "bg-red-500/20 border border-red-500/50 text-red-400"
+              : "bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
+          }`}
+        >
+          <i
+            className={`bi ${
+              voiceVolume === 0 && streamVolume === 0
+                ? "bi-volume-mute-fill"
+                : voiceVolume < 50
+                ? "bi-volume-down-fill"
+                : "bi-volume-up-fill"
+            } text-base sm:text-lg`}
+          />
         </button>
 
         {/* 3. Camera */}
@@ -2089,7 +2267,10 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
 
             <button
               type="button"
-              onClick={() => setMenuOpen((prev) => !prev)}
+              onClick={() => {
+                setVolumeOpen(false);
+                setMenuOpen((prev) => !prev);
+              }}
               title={`Calidad de transmisión (${
                 getQualityPreset(screenQuality).label
               })`}
@@ -2161,7 +2342,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       className="relative w-full h-dvh bg-[#0b0d11] text-zinc-100 overflow-hidden select-none"
     >
       {/* Persistent Screen System Audio Output (Mix-Minus Voice plays via TreeAudioMixer) */}
-      <StreamAudio stream={remoteScreenStream} />
+      <StreamAudio stream={remoteScreenStream} volumePct={streamVolume} />
 
       {/* Top Floating Toast when # Mesa is copied */}
       {copiedCode && (
@@ -2199,7 +2380,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         /* ==================== MODE A-EXPANDED: FULLSCREEN SINGLE CAMERA ==================== */
         <div
           onClick={() => {
-            if (menuOpen) setMenuOpen(false);
+            closePopovers();
           }}
           className="group/exp relative w-full h-full bg-[#07090c]"
         >
@@ -2208,8 +2389,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             onTapStage={() => {
               if (isTouchDevice) {
                 triggerTouchUsersReveal();
-              } else if (menuOpen) {
-                setMenuOpen(false);
+              } else {
+                closePopovers();
               }
             }}
           >
@@ -2296,7 +2477,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         /* ==================== MODE A: REGULAR CALL (1 TO 10 USERS) ==================== */
         <div
           onClick={() => {
-            if (menuOpen) setMenuOpen(false);
+            closePopovers();
           }}
           className="w-full h-full flex items-center justify-center p-4 sm:p-8 pb-22 sm:pb-24 overflow-y-auto"
         >
@@ -2415,8 +2596,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             onTapStage={() => {
               if (isTouchDevice) {
                 triggerTouchUsersReveal();
-              } else if (menuOpen) {
-                setMenuOpen(false);
+              } else {
+                closePopovers();
               }
             }}
           >
@@ -2459,8 +2640,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           onClick={() => {
             if (isTouchDevice) {
               triggerTouchUsersReveal();
-            } else if (menuOpen) {
-              setMenuOpen(false);
+            } else {
+              closePopovers();
             }
           }}
           className="w-full h-full flex flex-col justify-between bg-[#07090c] p-2.5 pb-18 gap-2.5"
@@ -2500,8 +2681,8 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           onClick={() => {
             if (isTouchDevice) {
               triggerTouchUsersReveal();
-            } else if (menuOpen) {
-              setMenuOpen(false);
+            } else {
+              closePopovers();
             }
           }}
           className="relative w-full h-full bg-[#07090c]"
@@ -2581,7 +2762,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         /* ==================== MODE C3: DESKTOP SCREEN SHARE + CLICK-TO-SWAP FLOATING TILES ==================== */
         <div
           onClick={() => {
-            if (menuOpen) setMenuOpen(false);
+            closePopovers();
           }}
           className="relative w-full h-full bg-[#07090c]"
         >

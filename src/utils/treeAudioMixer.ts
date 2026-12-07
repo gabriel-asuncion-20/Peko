@@ -13,6 +13,7 @@ export class TreeAudioMixer {
   private ctx: AudioContext;
   private localSource: MediaStreamAudioSourceNode | null = null;
   private localGain: GainNode;
+  private speakerGain: GainNode;
 
   // Outgoing Mix-Minus bus per neighbor peerId
   private outputs = new Map<
@@ -33,7 +34,10 @@ export class TreeAudioMixer {
     }
   >();
 
-  constructor(initialLocalTrack: MediaStreamTrack | null) {
+  constructor(
+    initialLocalTrack: MediaStreamTrack | null,
+    initialVoiceVolumePct = 100
+  ) {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext })
@@ -41,6 +45,13 @@ export class TreeAudioMixer {
     this.ctx = new AudioCtx({ latencyHint: "interactive" });
     this.localGain = this.ctx.createGain();
     this.localGain.gain.value = 1;
+
+    this.speakerGain = this.ctx.createGain();
+    this.speakerGain.gain.value = Math.max(
+      0,
+      Math.min(2, initialVoiceVolumePct / 100)
+    );
+    this.speakerGain.connect(this.ctx.destination);
 
     if (initialLocalTrack) {
       this.setLocalTrack(initialLocalTrack);
@@ -55,6 +66,12 @@ export class TreeAudioMixer {
       this.ctx.resume().catch(() => {});
     }
   };
+
+  setVoiceVolume(volumePct: number) {
+    this.resume();
+    const clamped = Math.max(0, Math.min(2, volumePct / 100));
+    this.speakerGain.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.015);
+  }
 
   setLocalTrack(track: MediaStreamTrack | null) {
     this.resume();
@@ -118,14 +135,16 @@ export class TreeAudioMixer {
 
     if (stream.getAudioTracks().length === 0) return;
 
-    // Hidden HTMLAudioElement plays neighbor's mix-minus audio to local speakers & keeps WebRTC pulling packets
+    // Hidden muted HTMLAudioElement keeps Chromium WebRTC pulling RTP packets while WebAudio speakerGain controls 0%-200% local volume
     const audioEl = document.createElement("audio");
     audioEl.autoplay = true;
+    audioEl.muted = true;
     audioEl.setAttribute("playsinline", "true");
     audioEl.srcObject = stream;
     audioEl.play().catch(() => {});
 
     const source = this.ctx.createMediaStreamSource(stream);
+    source.connect(this.speakerGain);
     const crossGains = new Map<string, GainNode>();
 
     for (const [outPeerId, outEntry] of this.outputs.entries()) {
@@ -204,6 +223,7 @@ export class TreeAudioMixer {
     try {
       this.localSource?.disconnect();
       this.localGain.disconnect();
+      this.speakerGain.disconnect();
       void this.ctx.close();
     } catch {
       // Ignore
