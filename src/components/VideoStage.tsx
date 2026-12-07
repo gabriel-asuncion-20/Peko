@@ -46,15 +46,30 @@ export function StreamVideo({
 interface StreamAudioProps {
   stream: MediaStream | null;
   volumePct?: number;
+  sinkId?: string;
 }
 
-export function StreamAudio({ stream, volumePct = 100 }: StreamAudioProps) {
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const ctxRef = useRef<AudioContext | null>(null);
+type SinkableCtx = AudioContext & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
+type SinkableEl = HTMLAudioElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
+export function StreamAudio({
+  stream,
+  volumePct = 100,
+  sinkId = "default",
+}: StreamAudioProps) {
+  const audioRef = useRef<SinkableEl | null>(null);
+  const ctxRef = useRef<SinkableCtx | null>(null);
   const gainRef = useRef<GainNode | null>(null);
   const usingWebAudioRef = useRef<boolean>(false);
   const volumeRef = useRef<number>(volumePct);
+  const sinkRef = useRef<string>(sinkId);
   volumeRef.current = volumePct;
+  sinkRef.current = sinkId;
 
   useEffect(() => {
     const el = audioRef.current;
@@ -74,11 +89,17 @@ export function StreamAudio({ stream, volumePct = 100 }: StreamAudioProps) {
         (window as unknown as { webkitAudioContext: typeof AudioContext })
           .webkitAudioContext;
       if (!ctxRef.current || ctxRef.current.state === "closed") {
-        ctxRef.current = new AudioCtx({ latencyHint: "interactive" });
+        ctxRef.current = new AudioCtx({
+          latencyHint: "interactive",
+        }) as SinkableCtx;
       }
       const ctx = ctxRef.current;
       if (ctx.state === "suspended") {
         ctx.resume().catch(() => {});
+      }
+      if (typeof ctx.setSinkId === "function") {
+        const targetSink = sinkRef.current === "default" ? "" : sinkRef.current;
+        ctx.setSinkId(targetSink).catch(() => {});
       }
       const gain = ctx.createGain();
       gain.gain.value = Math.max(0, Math.min(2, volumeRef.current / 100));
@@ -92,6 +113,10 @@ export function StreamAudio({ stream, volumePct = 100 }: StreamAudioProps) {
       usingWebAudioRef.current = false;
       el.muted = false;
       el.volume = Math.max(0, Math.min(1, volumeRef.current / 100));
+      if (typeof el.setSinkId === "function") {
+        const targetSink = sinkRef.current === "default" ? "" : sinkRef.current;
+        el.setSinkId(targetSink).catch(() => {});
+      }
     }
 
     el.play().catch(() => {});
@@ -133,6 +158,22 @@ export function StreamAudio({ stream, volumePct = 100 }: StreamAudioProps) {
       audioRef.current.volume = Math.max(0, Math.min(1, clamped));
     }
   }, [volumePct]);
+
+  useEffect(() => {
+    const targetSink = sinkId === "default" ? "" : sinkId;
+    if (
+      usingWebAudioRef.current &&
+      ctxRef.current &&
+      typeof ctxRef.current.setSinkId === "function"
+    ) {
+      ctxRef.current.setSinkId(targetSink).catch(() => {});
+    } else if (
+      audioRef.current &&
+      typeof audioRef.current.setSinkId === "function"
+    ) {
+      audioRef.current.setSinkId(targetSink).catch(() => {});
+    }
+  }, [sinkId]);
 
   useEffect(() => {
     return () => {

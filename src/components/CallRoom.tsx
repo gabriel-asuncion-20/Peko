@@ -196,6 +196,12 @@ function detectIsMobileDevice(): boolean {
   );
 }
 
+function isBluetoothDeviceLabel(label: string): boolean {
+  return /\b(bluetooth|airpods|galaxy buds|pixel buds|buds|wireless|hands-free|handsfree|sco|headset bt|bt|wh-|wf-|jbl|sony|bose|beats|soundcore|anker|skullcandy|edifier|marshall)\b/i.test(
+    label
+  );
+}
+
 /**
  * Breadth-First Search (BFS) Sub-host slot allocator on Root Host `A`:
  * 1) Fills Root Host `A` up to MAX_ROOT_CHILDREN (3: B, C, D).
@@ -308,6 +314,19 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
   const prevVoiceVolRef = useRef<number>(100);
   const [streamVolume, setStreamVolume] = useState(100);
   const prevStreamVolRef = useRef<number>(100);
+
+  // Audio Input / Output Devices & Live Bluetooth Detection
+  const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
+  const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
+  const [supportsOutputSelection, setSupportsOutputSelection] = useState(false);
+  const [selectedInputId, setSelectedInputId] = useState<string>("default");
+  const selectedInputIdRef = useRef<string>("default");
+  const [selectedOutputId, setSelectedOutputId] = useState<string>("default");
+  const selectedOutputIdRef = useRef<string>("default");
+  const knownDeviceIdsRef = useRef<Set<string>>(new Set());
+  const [btToast, setBtToast] = useState<string | null>(null);
+  const btToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [copiedCode, setCopiedCode] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [touchUsersVisible, setTouchUsersVisible] = useState(false);
@@ -463,6 +482,13 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         typeof navigator.mediaDevices?.getDisplayMedia === "function" && !isIOS;
       setCanShareScreen(hasDisplayMedia);
       myProfileRef.current.isMobile = detectIsMobileDevice();
+
+      const canSetSink =
+        (typeof AudioContext !== "undefined" &&
+          "setSinkId" in AudioContext.prototype) ||
+        (typeof HTMLMediaElement !== "undefined" &&
+          "setSinkId" in HTMLMediaElement.prototype);
+      setSupportsOutputSelection(canSetSink);
     };
 
     const onFsChange = () => {
@@ -534,7 +560,150 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
     [broadcastToNeighbors]
   );
 
-  // Relay a screen or camera stream to a specific neighbor
+  const showBluetoothToast = useCallback((msg: string) => {
+    setBtToast(msg);
+    if (btToastTimerRef.current) clearTimeout(btToastTimerRef.current);
+    btToastTimerRef.current = setTimeout(() => {
+      setBtToast(null);
+    }, 3200);
+  }, []);
+
+  const handleSelectInputDevice = useCallback(
+    async (deviceId: string, keepCurrentMicState = true) => {
+      selectedInputIdRef.current = deviceId;
+      setSelectedInputId(deviceId);
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            ...(deviceId && deviceId !== "default"
+              ? { deviceId: { exact: deviceId } }
+              : {}),
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+        const newTrack = stream.getAudioTracks()[0];
+        if (!newTrack) return;
+
+        const shouldEnable = keepCurrentMicState
+          ? myProfileRef.current.micOn
+          : true;
+        newTrack.enabled = shouldEnable;
+
+        const oldProc = voiceProcRef.current;
+        const newProc = await createVoiceProcessor(
+          newTrack,
+          noiseGateRef.current,
+          handleSpeakingState
+        );
+        newProc.setMicEnabled(shouldEnable);
+        voiceProcRef.current = newProc;
+        audioMixerRef.current?.setLocalTrack(newProc.outputTrack);
+        oldProc?.destroy();
+
+        setMicOn(shouldEnable);
+        syncMyProfile({ micOn: shouldEnable });
+      } catch {
+        // Fallback to default mic if specific device failed
+        if (deviceId !== "default") {
+          selectedInputIdRef.current = "default";
+          setSelectedInputId("default");
+        }
+      }
+    },
+    [handleSpeakingState, syncMyProfile]
+  );
+
+  const handleSelectOutputDevice = useCallback(async (deviceId: string) => {
+    selectedOutputIdRef.current = deviceId;
+    setSelectedOutputId(deviceId);
+    await audioMixerRef.current?.setOutputDevice(deviceId);
+  }, []);
+
+  const refreshAudioDevices = useCallback(
+    async (fromHotplug = false) => {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      try {
+        const all = await navigator.mediaDevices.enumerateDevices();
+        const inputs = all.filter((d) => d.kind === "audioinput" && d.deviceId);
+        const outputs = all.filter(
+          (d) => d.kind === "audiooutput" && d.deviceId
+        );
+
+        setAudioInputs(inputs);
+        setAudioOutputs(outputs);
+
+        if (fromHotplug && knownDeviceIdsRef.current.size > 0) {
+          // 1) Auto-detect newly connected Bluetooth output or input
+          const newBtOutput = outputs.find(
+            (d) =>
+              !knownDeviceIdsRef.current.has(`out:${d.deviceId}`) &&
+              isBluetoothDeviceLabel(d.label)
+          );
+          const newBtInput = inputs.find(
+            (d) =>
+              !knownDeviceIdsRef.current.has(`in:${d.deviceId}`) &&
+              isBluetoothDeviceLabel(d.label)
+          );
+
+          if (newBtOutput) {
+            await handleSelectOutputDevice(newBtOutput.deviceId);
+            showBluetoothToast(
+              `Bluetooth conectado: ${newBtOutput.label || "Audio Bluetooth"}`
+            );
+          }
+          if (newBtInput) {
+            await handleSelectInputDevice(newBtInput.deviceId, true);
+            if (!newBtOutput) {
+              showBluetoothToast(
+                `Bluetooth conectado: ${
+                  newBtInput.label || "Micrófono Bluetooth"
+                }`
+              );
+            }
+          }
+
+          // 2) Fallback to default if the active device was disconnected/powered off
+          if (
+            selectedInputIdRef.current !== "default" &&
+            !inputs.some((d) => d.deviceId === selectedInputIdRef.current)
+          ) {
+            await handleSelectInputDevice("default", true);
+          }
+          if (
+            selectedOutputIdRef.current !== "default" &&
+            !outputs.some((d) => d.deviceId === selectedOutputIdRef.current)
+          ) {
+            await handleSelectOutputDevice("default");
+          }
+        }
+
+        const nextKnown = new Set<string>();
+        inputs.forEach((d) => nextKnown.add(`in:${d.deviceId}`));
+        outputs.forEach((d) => nextKnown.add(`out:${d.deviceId}`));
+        knownDeviceIdsRef.current = nextKnown;
+      } catch {
+        // Ignore enumerate errors
+      }
+    },
+    [handleSelectInputDevice, handleSelectOutputDevice, showBluetoothToast]
+  );
+
+  useEffect(() => {
+    const onDeviceChange = () => {
+      void refreshAudioDevices(true);
+    };
+    navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.(
+        "devicechange",
+        onDeviceChange
+      );
+    };
+  }, [refreshAudioDevices]);
   const pushVideoToNeighbor = useCallback(
     (
       neighborPeerId: string,
@@ -764,6 +933,11 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
 
       let processedLocalAudio: MediaStreamTrack | null = null;
       if (acquiredAudioTrack) {
+        const initialDevId = acquiredAudioTrack.getSettings?.()?.deviceId;
+        if (initialDevId) {
+          selectedInputIdRef.current = initialDevId;
+          setSelectedInputId(initialDevId);
+        }
         acquiredAudioTrack.enabled = true;
         const proc = await createVoiceProcessor(
           acquiredAudioTrack,
@@ -788,6 +962,28 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         voiceVolRef.current
       );
       audioMixerRef.current = mixer;
+
+      // Populate input/output device lists & auto-route if Bluetooth output is already connected
+      await refreshAudioDevices(false);
+      if (navigator.mediaDevices?.enumerateDevices) {
+        try {
+          const devs = await navigator.mediaDevices.enumerateDevices();
+          const btOut = devs.find(
+            (d) =>
+              d.kind === "audiooutput" &&
+              d.deviceId &&
+              isBluetoothDeviceLabel(d.label)
+          );
+          if (btOut) {
+            selectedOutputIdRef.current = btOut.deviceId;
+            setSelectedOutputId(btOut.deviceId);
+            await mixer.setOutputDevice(btOut.deviceId);
+          }
+        } catch {
+          // Ignore
+        }
+      }
+
       setRequestingPerms(false);
 
       const { Peer } = await import("peerjs");
@@ -1502,6 +1698,11 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       });
       const track = s.getAudioTracks()[0];
       if (track) {
+        const devId = track.getSettings?.()?.deviceId;
+        if (devId) {
+          selectedInputIdRef.current = devId;
+          setSelectedInputId(devId);
+        }
         const proc = await createVoiceProcessor(
           track,
           noiseGateRef.current,
@@ -1511,6 +1712,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         audioMixerRef.current?.setLocalTrack(proc.outputTrack);
         setMicOn(true);
         syncMyProfile({ micOn: true });
+        void refreshAudioDevices(false);
       }
     } catch {
       // Permission denied
@@ -1998,16 +2200,35 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
   const avatarSizing = getRegularAvatarSize();
   const isImmersiveStage = anyScreenOn || !!expandedCamSlot;
 
-  // Reusable Bottom-Center Icon-Only Control Dock (positioned exactly where user's arrow points)
+  // Reusable Bottom-Center Icon-Only Control Dock (responsive across mobile & desktop)
   const anyPopoverOpen = menuOpen || volumeOpen;
   const closePopovers = () => {
     if (menuOpen) setMenuOpen(false);
     if (volumeOpen) setVolumeOpen(false);
   };
 
+  const activeInputDevice = audioInputs.find(
+    (d) => d.deviceId === selectedInputId
+  );
+  const activeOutputDevice = audioOutputs.find(
+    (d) => d.deviceId === selectedOutputId
+  );
+  const activeInputIsBt = !!(
+    activeInputDevice && isBluetoothDeviceLabel(activeInputDevice.label)
+  );
+  const activeOutputIsBt = !!(
+    activeOutputDevice && isBluetoothDeviceLabel(activeOutputDevice.label)
+  );
+  const anyBtDetected =
+    audioInputs.some((d) => isBluetoothDeviceLabel(d.label)) ||
+    audioOutputs.some((d) => isBluetoothDeviceLabel(d.label));
+
+  const dockBtnBase =
+    "relative w-9 h-9 sm:w-11 sm:h-11 shrink-0 rounded-full flex items-center justify-center transition cursor-pointer";
+
   const renderBottomIconDock = (autoHideOnImmersive: boolean) => (
     <div
-      className={`group/dock fixed bottom-0 inset-x-0 mx-auto w-fit max-w-[96vw] z-50 flex flex-col items-center justify-end pb-4 pt-6 px-3 ${
+      className={`group/dock fixed bottom-0 inset-x-0 z-50 flex flex-col items-center justify-end pb-3 sm:pb-4 pt-5 px-2 ${
         autoHideOnImmersive &&
         isTouchDevice &&
         !touchUsersVisible &&
@@ -2016,11 +2237,11 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           : ""
       }`}
     >
-      {/* Volume Sliders Popover (Voice + Screen Transmission, 0% - 200%) */}
+      {/* Audio Popover: Volume (0%-200%) + Input Devices + Output Devices + Bluetooth */}
       {volumeOpen && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="mb-2.5 p-3.5 rounded-2xl border border-zinc-700 bg-[#12161e]/95 backdrop-blur-md shadow-2xl w-64 space-y-3 text-xs"
+          className="mb-2.5 p-3.5 rounded-2xl border border-zinc-700 bg-[#12161e]/95 backdrop-blur-md shadow-2xl w-[min(92vw,310px)] max-h-[68dvh] overflow-y-auto no-scrollbar space-y-3 text-xs"
         >
           {/* Voice Volume Row */}
           <div className="space-y-1.5">
@@ -2101,6 +2322,145 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
               className="w-full cursor-pointer"
             />
           </div>
+
+          {/* Audio Input Devices (Microphone + Bluetooth) */}
+          <div className="space-y-1.5 pt-2.5 border-t border-zinc-800/80">
+            <div className="flex items-center justify-between text-zinc-400 px-0.5">
+              <span className="flex items-center gap-1.5 font-medium text-zinc-300">
+                <i className="bi bi-mic text-xs" />
+                <span>Entrada de audio</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void refreshAudioDevices(false)}
+                title="Buscar dispositivos y Bluetooth"
+                className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-sky-400 transition cursor-pointer"
+              >
+                <i className="bi bi-arrow-clockwise text-xs" />
+              </button>
+            </div>
+
+            <div className="space-y-1 max-h-28 overflow-y-auto no-scrollbar">
+              {audioInputs.length === 0 ? (
+                <div className="px-2.5 py-1.5 rounded-lg bg-zinc-800/60 text-zinc-400">
+                  Predeterminado del sistema
+                </div>
+              ) : (
+                audioInputs.map((dev, idx) => {
+                  const isBt = isBluetoothDeviceLabel(dev.label);
+                  const isSelected =
+                    selectedInputId === dev.deviceId ||
+                    (selectedInputId === "default" && idx === 0);
+                  const cleanLabel =
+                    dev.label ||
+                    (dev.deviceId === "default"
+                      ? "Predeterminado"
+                      : `Micrófono ${idx + 1}`);
+                  return (
+                    <button
+                      key={dev.deviceId || idx}
+                      type="button"
+                      onClick={() => void handleSelectInputDevice(dev.deviceId)}
+                      className={`w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left transition cursor-pointer border ${
+                        isSelected
+                          ? "bg-sky-500/15 border-sky-400/70 text-sky-200 font-medium"
+                          : "bg-zinc-800/70 border-zinc-800 hover:bg-zinc-800 text-zinc-300"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <i
+                          className={`bi ${
+                            isBt
+                              ? "bi-bluetooth text-sky-400"
+                              : "bi-mic-fill text-zinc-400"
+                          } shrink-0`}
+                        />
+                        <span className="truncate">{cleanLabel}</span>
+                      </span>
+                      {isSelected && (
+                        <i className="bi bi-check2 text-sky-400 shrink-0" />
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Audio Output Devices (Speakers / Headphones / Bluetooth) */}
+          <div className="space-y-1.5 pt-2.5 border-t border-zinc-800/80">
+            <div className="flex items-center justify-between text-zinc-400 px-0.5">
+              <span className="flex items-center gap-1.5 font-medium text-zinc-300">
+                <i className="bi bi-headphones text-xs" />
+                <span>Salida de audio</span>
+              </span>
+              {anyBtDetected && (
+                <span className="flex items-center gap-1 text-[11px] text-sky-400">
+                  <i className="bi bi-bluetooth" />
+                  <span>Bluetooth</span>
+                </span>
+              )}
+            </div>
+
+            {supportsOutputSelection && audioOutputs.length > 0 ? (
+              <div className="space-y-1 max-h-28 overflow-y-auto no-scrollbar">
+                {audioOutputs.map((dev, idx) => {
+                  const isBt = isBluetoothDeviceLabel(dev.label);
+                  const isSelected =
+                    selectedOutputId === dev.deviceId ||
+                    (selectedOutputId === "default" && idx === 0);
+                  const cleanLabel =
+                    dev.label ||
+                    (dev.deviceId === "default"
+                      ? "Predeterminado"
+                      : `Altavoz ${idx + 1}`);
+                  return (
+                    <button
+                      key={dev.deviceId || idx}
+                      type="button"
+                      onClick={() =>
+                        void handleSelectOutputDevice(dev.deviceId)
+                      }
+                      className={`w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left transition cursor-pointer border ${
+                        isSelected
+                          ? "bg-sky-500/15 border-sky-400/70 text-sky-200 font-medium"
+                          : "bg-zinc-800/70 border-zinc-800 hover:bg-zinc-800 text-zinc-300"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <i
+                          className={`bi ${
+                            isBt
+                              ? "bi-bluetooth text-sky-400"
+                              : "bi-volume-up-fill text-zinc-400"
+                          } shrink-0`}
+                        />
+                        <span className="truncate">{cleanLabel}</span>
+                      </span>
+                      {isSelected && (
+                        <i className="bi bi-check2 text-sky-400 shrink-0" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="px-2.5 py-2 rounded-xl bg-zinc-800/60 border border-zinc-800 flex items-center gap-2 text-zinc-300">
+                <i
+                  className={`bi ${
+                    activeInputIsBt || anyBtDetected
+                      ? "bi-bluetooth text-sky-400"
+                      : "bi-phone text-zinc-400"
+                  } shrink-0`}
+                />
+                <span className="leading-snug">
+                  {activeInputIsBt || anyBtDetected
+                    ? "Audio enrutado al Bluetooth conectado"
+                    : "Salida automática del dispositivo / Bluetooth"}
+                </span>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -2108,7 +2468,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       {menuOpen && canShareScreen && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="mb-2.5 p-2 rounded-2xl border border-zinc-700 bg-[#12161e]/95 backdrop-blur-md shadow-2xl grid grid-cols-2 gap-1.5 w-56"
+          className="mb-2.5 p-2 rounded-2xl border border-zinc-700 bg-[#12161e]/95 backdrop-blur-md shadow-2xl grid grid-cols-2 gap-1.5 w-[min(90vw,230px)]"
         >
           {SCREEN_QUALITY_PRESETS.map((preset) => {
             const active = screenQuality === preset.id;
@@ -2133,10 +2493,10 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
         </div>
       )}
 
-      {/* Icon-Only Pill Bar */}
+      {/* Icon-Only Responsive Pill Bar (fits phones & desktop identically without clipping) */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex items-center gap-1.5 sm:gap-2.5 px-3 py-2 rounded-full border border-zinc-700/90 bg-[#12161e]/95 backdrop-blur-md shadow-2xl transition-opacity duration-200 ${
+        className={`flex items-center gap-1.5 sm:gap-2.5 px-2.5 sm:px-3.5 py-1.5 sm:py-2 max-w-[calc(100vw-16px)] overflow-x-auto no-scrollbar rounded-full border border-zinc-700/90 bg-[#12161e]/95 backdrop-blur-md shadow-2xl transition-opacity duration-200 ${
           !autoHideOnImmersive || anyPopoverOpen
             ? "opacity-100"
             : isTouchDevice
@@ -2152,7 +2512,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           onClick={handleToggleMic}
           title={micOn ? "Silenciar micrófono" : "Activar micrófono"}
           aria-label={micOn ? "Silenciar micrófono" : "Activar micrófono"}
-          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+          className={`${dockBtnBase} ${
             micOn
               ? "bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
               : "bg-red-500/20 border border-red-500/50 text-red-400 hover:bg-red-500/30"
@@ -2161,8 +2521,13 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           <i
             className={`bi ${
               micOn ? "bi-mic-fill" : "bi-mic-mute-fill"
-            } text-base sm:text-lg`}
+            } text-sm sm:text-lg`}
           />
+          {activeInputIsBt && (
+            <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-sky-500 text-zinc-950 flex items-center justify-center shadow">
+              <i className="bi bi-bluetooth text-[9px]" />
+            </span>
+          )}
         </button>
 
         {/* 2. Noise Suppression (Discord Voice Gate) */}
@@ -2175,25 +2540,29 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
               : "Supresión de ruido: Desactivada"
           }
           aria-label="Supresión de ruido"
-          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+          className={`${dockBtnBase} ${
             noiseGateOn
               ? "bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/30"
               : "bg-zinc-800 hover:bg-zinc-700 text-zinc-400"
           }`}
         >
-          <i className="bi bi-soundwave text-base sm:text-lg" />
+          <i className="bi bi-soundwave text-sm sm:text-lg" />
         </button>
 
-        {/* 2b. Volume Control (Voice + Stream) */}
+        {/* 2b. Audio Settings: Volume + Input/Output + Bluetooth */}
         <button
           type="button"
           onClick={() => {
             setMenuOpen(false);
-            setVolumeOpen((prev) => !prev);
+            setVolumeOpen((prev) => {
+              const next = !prev;
+              if (next) void refreshAudioDevices(false);
+              return next;
+            });
           }}
-          title={`Volumen (Voz ${voiceVolume}% · Transmisión ${streamVolume}%)`}
-          aria-label="Ajustar volumen de voz y transmisión"
-          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+          title="Volumen y dispositivos de entrada/salida (Bluetooth)"
+          aria-label="Volumen y dispositivos de audio"
+          className={`${dockBtnBase} ${
             volumeOpen
               ? "bg-zinc-100 text-zinc-950"
               : voiceVolume === 0 && streamVolume === 0
@@ -2208,8 +2577,13 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
                 : voiceVolume < 50
                 ? "bi-volume-down-fill"
                 : "bi-volume-up-fill"
-            } text-base sm:text-lg`}
+            } text-sm sm:text-lg`}
           />
+          {activeOutputIsBt && (
+            <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-sky-500 text-zinc-950 flex items-center justify-center shadow">
+              <i className="bi bi-bluetooth text-[9px]" />
+            </span>
+          )}
         </button>
 
         {/* 3. Camera */}
@@ -2218,7 +2592,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           onClick={() => handleToggleCam()}
           title={camOn ? "Apagar cámara" : "Encender cámara"}
           aria-label={camOn ? "Apagar cámara" : "Encender cámara"}
-          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+          className={`${dockBtnBase} ${
             camOn
               ? "bg-sky-500 text-zinc-950 hover:bg-sky-400"
               : "bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
@@ -2227,7 +2601,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           <i
             className={`bi ${
               camOn ? "bi-camera-video-fill" : "bi-camera-video-off-fill"
-            } text-base sm:text-lg`}
+            } text-sm sm:text-lg`}
           />
         </button>
 
@@ -2238,9 +2612,9 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             onClick={handleFlipMobileCamera}
             title="Girar cámara"
             aria-label="Girar cámara"
-            className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-100 flex items-center justify-center transition cursor-pointer"
+            className={`${dockBtnBase} bg-zinc-800 hover:bg-zinc-700 text-zinc-100`}
           >
-            <i className="bi bi-arrow-repeat text-base sm:text-lg" />
+            <i className="bi bi-arrow-repeat text-sm sm:text-lg" />
           </button>
         )}
 
@@ -2256,13 +2630,13 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
               aria-label={
                 myScreenOn ? "Dejar de compartir pantalla" : "Compartir pantalla"
               }
-              className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+              className={`${dockBtnBase} ${
                 myScreenOn
                   ? "bg-emerald-400 text-zinc-950 hover:bg-emerald-300"
                   : "bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
               }`}
             >
-              <i className="bi bi-display text-base sm:text-lg" />
+              <i className="bi bi-display text-sm sm:text-lg" />
             </button>
 
             <button
@@ -2275,13 +2649,13 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
                 getQualityPreset(screenQuality).label
               })`}
               aria-label="Calidad de transmisión"
-              className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+              className={`${dockBtnBase} ${
                 menuOpen
                   ? "bg-zinc-100 text-zinc-950"
                   : "bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
               }`}
             >
-              <i className="bi bi-sliders text-base sm:text-lg" />
+              <i className="bi bi-sliders text-sm sm:text-lg" />
             </button>
           </>
         )}
@@ -2292,7 +2666,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           onClick={handleCopyMesa}
           title={`Mesa #${mesaCode} (${totalUsers}/${MAX_MESA_USERS}) · Copiar código`}
           aria-label="Copiar número de mesa"
-          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition cursor-pointer ${
+          className={`${dockBtnBase} ${
             copiedCode
               ? "bg-emerald-500/20 border border-emerald-400/60 text-emerald-400"
               : "bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
@@ -2301,7 +2675,7 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           <i
             className={`bi ${
               copiedCode ? "bi-check2" : "bi-clipboard"
-            } text-base sm:text-lg`}
+            } text-sm sm:text-lg`}
           />
         </button>
 
@@ -2313,12 +2687,12 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             isFullscreen ? "Salir de pantalla completa" : "Pantalla completa"
           }
           aria-label="Pantalla completa"
-          className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center justify-center transition cursor-pointer"
+          className={`${dockBtnBase} bg-zinc-800 hover:bg-zinc-700 text-zinc-200`}
         >
           <i
             className={`bi ${
               isFullscreen ? "bi-fullscreen-exit" : "bi-fullscreen"
-            } text-sm sm:text-base`}
+            } text-xs sm:text-base`}
           />
         </button>
 
@@ -2328,9 +2702,9 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           onClick={handleLeave}
           title="Salir de la mesa"
           aria-label="Salir de la mesa"
-          className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-red-500/90 hover:bg-red-500 text-white flex items-center justify-center transition cursor-pointer"
+          className={`${dockBtnBase} bg-red-500/90 hover:bg-red-500 text-white`}
         >
-          <i className="bi bi-telephone-x-fill text-sm sm:text-base" />
+          <i className="bi bi-telephone-x-fill text-xs sm:text-base" />
         </button>
       </div>
     </div>
@@ -2342,16 +2716,31 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
       className="relative w-full h-dvh bg-[#0b0d11] text-zinc-100 overflow-hidden select-none"
     >
       {/* Persistent Screen System Audio Output (Mix-Minus Voice plays via TreeAudioMixer) */}
-      <StreamAudio stream={remoteScreenStream} volumePct={streamVolume} />
+      <StreamAudio
+        stream={remoteScreenStream}
+        volumePct={streamVolume}
+        sinkId={selectedOutputId}
+      />
 
       {/* Top Floating Toast when # Mesa is copied */}
       {copiedCode && (
         <div
           role="status"
-          className="fixed top-5 inset-x-0 mx-auto w-fit z-50 px-4 py-2 rounded-full border border-emerald-400/80 bg-[#141820]/95 text-emerald-400 text-xs sm:text-sm font-semibold shadow-2xl flex items-center gap-2 pointer-events-none"
+          className="fixed top-5 inset-x-0 mx-auto w-fit max-w-[90vw] z-50 px-4 py-2 rounded-full border border-emerald-400/80 bg-[#141820]/95 text-emerald-400 text-xs sm:text-sm font-semibold shadow-2xl flex items-center gap-2 pointer-events-none"
         >
-          <i className="bi bi-check2-circle text-base" />
-          <span># de mesa copiada ({mesaCode})</span>
+          <i className="bi bi-check2-circle text-base shrink-0" />
+          <span className="truncate"># de mesa copiada ({mesaCode})</span>
+        </div>
+      )}
+
+      {/* Top Floating Toast when Bluetooth connects automatically */}
+      {btToast && !copiedCode && (
+        <div
+          role="status"
+          className="fixed top-5 inset-x-0 mx-auto w-fit max-w-[90vw] z-50 px-4 py-2 rounded-full border border-sky-400/80 bg-[#141820]/95 text-sky-300 text-xs sm:text-sm font-semibold shadow-2xl flex items-center gap-2 pointer-events-none"
+        >
+          <i className="bi bi-bluetooth text-base shrink-0" />
+          <span className="truncate">{btToast}</span>
         </div>
       )}
 
@@ -2404,14 +2793,14 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
               setExpandedCamSlot(null);
             }}
             title="Reducir cámara"
-            className={`fixed top-4 left-4 z-40 px-3 py-2 rounded-xl border border-zinc-700 bg-[#141820]/90 hover:bg-zinc-800 text-zinc-100 text-xs sm:text-sm font-medium shadow-xl flex items-center gap-2 cursor-pointer transition ${
+            aria-label="Reducir cámara"
+            className={`fixed top-4 left-4 z-40 w-10 h-10 rounded-full border border-zinc-700 bg-[#141820]/90 hover:bg-zinc-800 text-zinc-100 shadow-xl flex items-center justify-center cursor-pointer transition ${
               isTouchDevice
                 ? "opacity-100"
                 : "opacity-0 group-hover/exp:opacity-100 focus:opacity-100"
             }`}
           >
-            <i className="bi bi-arrows-angle-contract text-xs" />
-            <span>Reducir</span>
+            <i className="bi bi-arrows-angle-contract text-sm" />
           </button>
 
           {/* Other active cameras as swap strip, or hover/tap avatars if no other camera is ON */}
@@ -2653,7 +3042,16 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
                 : "border border-zinc-800"
             }`}
           >
-            <PinchZoomStage enableZoom={mainSlot === "screen"}>
+            <PinchZoomStage
+              enableZoom={mainSlot === "screen"}
+              onTapStage={() => {
+                if (isTouchDevice) {
+                  triggerTouchUsersReveal();
+                } else {
+                  closePopovers();
+                }
+              }}
+            >
               {renderSlotVisual(mainSlot, true)}
             </PinchZoomStage>
           </div>
@@ -2687,7 +3085,16 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
           }}
           className="relative w-full h-full bg-[#07090c]"
         >
-          <PinchZoomStage enableZoom={mainSlot === "screen"}>
+          <PinchZoomStage
+            enableZoom={mainSlot === "screen"}
+            onTapStage={() => {
+              if (isTouchDevice) {
+                triggerTouchUsersReveal();
+              } else {
+                closePopovers();
+              }
+            }}
+          >
             {renderSlotVisual(mainSlot, true)}
           </PinchZoomStage>
 
@@ -2698,10 +3105,11 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
                 e.stopPropagation();
                 setPipMinimized(false);
               }}
-              className={`fixed ${pipCornerPosClass[pipCorner]} z-30 px-3 py-1.5 rounded-full border-2 border-zinc-200 bg-[#141820]/95 text-xs font-semibold text-zinc-100 shadow-xl flex items-center gap-1.5 cursor-pointer`}
+              title="Mostrar cámaras"
+              aria-label="Mostrar cámaras"
+              className={`fixed ${pipCornerPosClass[pipCorner]} z-30 w-10 h-10 rounded-full border border-zinc-700 bg-[#12161e]/95 text-zinc-100 shadow-xl flex items-center justify-center cursor-pointer`}
             >
-              <i className="bi bi-eye" />
-              <span>Cámaras ({miniSlots.length})</span>
+              <i className="bi bi-eye text-base" />
             </button>
           ) : (
             <div
@@ -2774,10 +3182,11 @@ export default function CallRoom({ session, onExit }: CallRoomProps) {
             <button
               type="button"
               onClick={() => setPipMinimized(false)}
-              className="fixed bottom-20 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full border border-zinc-600 bg-[#141820]/90 hover:bg-zinc-800 text-xs font-medium text-zinc-200 shadow-xl flex items-center gap-2 cursor-pointer transition"
+              title="Mostrar miniaturas"
+              aria-label="Mostrar miniaturas"
+              className="fixed bottom-20 left-1/2 -translate-x-1/2 z-30 w-10 h-10 rounded-full border border-zinc-700 bg-[#12161e]/95 hover:bg-zinc-800 text-zinc-100 shadow-xl flex items-center justify-center cursor-pointer transition"
             >
-              <i className="bi bi-eye" />
-              <span>Mostrar miniaturas ({miniSlots.length})</span>
+              <i className="bi bi-eye text-base" />
             </button>
           ) : (
             <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 max-w-[94vw] overflow-x-auto px-2 py-1">

@@ -9,11 +9,21 @@
  * This guarantees all up-to-10 participants across Root Host, Sub-hosts, and Leaf nodes
  * hear everyone else in real time over 1 audio track per link with zero echo.
  */
+type SinkableAudioContext = AudioContext & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
+type SinkableAudioElement = HTMLAudioElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
 export class TreeAudioMixer {
-  private ctx: AudioContext;
+  private ctx: SinkableAudioContext;
   private localSource: MediaStreamAudioSourceNode | null = null;
   private localGain: GainNode;
   private speakerGain: GainNode;
+  private fallbackSpeakerDest: MediaStreamAudioDestinationNode | null = null;
+  private fallbackSpeakerEl: SinkableAudioElement | null = null;
 
   // Outgoing Mix-Minus bus per neighbor peerId
   private outputs = new Map<
@@ -51,7 +61,24 @@ export class TreeAudioMixer {
       0,
       Math.min(2, initialVoiceVolumePct / 100)
     );
-    this.speakerGain.connect(this.ctx.destination);
+
+    if (typeof this.ctx.setSinkId === "function") {
+      this.speakerGain.connect(this.ctx.destination);
+    } else if (
+      typeof HTMLMediaElement !== "undefined" &&
+      "setSinkId" in HTMLMediaElement.prototype
+    ) {
+      this.fallbackSpeakerDest = this.ctx.createMediaStreamDestination();
+      this.speakerGain.connect(this.fallbackSpeakerDest);
+      const outEl = document.createElement("audio") as SinkableAudioElement;
+      outEl.autoplay = true;
+      outEl.setAttribute("playsinline", "true");
+      outEl.srcObject = this.fallbackSpeakerDest.stream;
+      outEl.play().catch(() => {});
+      this.fallbackSpeakerEl = outEl;
+    } else {
+      this.speakerGain.connect(this.ctx.destination);
+    }
 
     if (initialLocalTrack) {
       this.setLocalTrack(initialLocalTrack);
@@ -71,6 +98,33 @@ export class TreeAudioMixer {
     this.resume();
     const clamped = Math.max(0, Math.min(2, volumePct / 100));
     this.speakerGain.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.015);
+    if (this.fallbackSpeakerEl) {
+      this.fallbackSpeakerEl.play().catch(() => {});
+    }
+  }
+
+  async setOutputDevice(deviceId: string) {
+    this.resume();
+    const sink = deviceId === "default" ? "" : deviceId;
+    try {
+      if (typeof this.ctx.setSinkId === "function") {
+        await this.ctx.setSinkId(sink);
+      } else if (
+        this.fallbackSpeakerEl &&
+        typeof this.fallbackSpeakerEl.setSinkId === "function"
+      ) {
+        await this.fallbackSpeakerEl.setSinkId(sink);
+      }
+    } catch {
+      // Fallback to default output if selected sink became unavailable
+      try {
+        if (typeof this.ctx.setSinkId === "function") {
+          await this.ctx.setSinkId("");
+        }
+      } catch {
+        // Ignore
+      }
+    }
   }
 
   setLocalTrack(track: MediaStreamTrack | null) {
@@ -221,6 +275,11 @@ export class TreeAudioMixer {
       this.removeNeighborInput(peerId);
     }
     try {
+      if (this.fallbackSpeakerEl) {
+        this.fallbackSpeakerEl.pause();
+        this.fallbackSpeakerEl.srcObject = null;
+      }
+      this.fallbackSpeakerDest?.disconnect();
       this.localSource?.disconnect();
       this.localGain.disconnect();
       this.speakerGain.disconnect();
